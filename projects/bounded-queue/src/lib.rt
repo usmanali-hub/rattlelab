@@ -1,0 +1,155 @@
+// bounded-queue: a fixed-capacity FIFO queue with proved edge cases.
+//
+// The contract, in plain English:
+// - `push` on a full queue fails (returns false) and changes
+//   nothing: no element is dropped, overwritten, or moved.
+// - `pop` returns the oldest element: elements come out in exactly
+//   the order they went in, however many times the ring buffer has
+//   wrapped around.
+// - The size never exceeds the capacity, and the capacity never
+//   changes after construction.
+// - Push-then-pop on an empty queue returns the pushed value and
+//   leaves the queue empty (stated as its own contract on
+//   `push_pop_roundtrip`, so the obligation is visible in one
+//   place).
+// - `pop` on an empty queue returns None and changes nothing.
+// - `peek` returns what `pop` would return, without removing it.
+//
+// Representation: a ring buffer. `buf` is allocated once at the
+// queue's capacity; `head` is the slot of the oldest element and
+// `len` the element count. Contracts talk about the queue through
+// specs.model — the list of elements in FIFO order — never about
+// slots directly. The ghost invariant (stated in specs/ as
+// `well_formed`) is: capacity > 0, head < capacity, len ≤ capacity.
+// It discharges every index and modulo obligation below, which is
+// what makes #[total] honest: no division by zero (capacity > 0),
+// no out-of-range slot (every index is reduced modulo capacity),
+// no overflow (head + len < 2 * capacity, and capacity is the
+// length of an allocated Vec — the allocation bound is the one
+// fact the proof takes from the standard library, named in
+// proofs/Lib.antt).
+//
+// Contract style follows the Rattle guide: specs/ vocabulary,
+// self.old/self.new, #[total] for no-panic + termination.
+// https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md
+//
+// Status: written and reviewed against the guide. Machine-checking
+// needs the 32 GiB Rattle build; pending hardware. The same
+// contracts run today in ../../demos/bounded_queue.py under
+// contractcheck.
+
+#[derive(Drop)]
+pub struct Queue {
+    buf: Vec<u64>,
+    head: usize,
+    len: usize,
+}
+
+impl Queue {
+    #[total]
+    pub fn new(capacity: usize) -> Queue
+        requires { 0 < capacity }
+        ensures {
+            specs.model result ≡ []
+            × specs.capacity result ≡ capacity
+            × specs.well_formed result
+        }
+    {
+        let mut buf = Vec::new();
+        // Loop invariant and measure live in proofs/Lib.antt:
+        // buf holds `buf.len()` zero slots, and
+        // (capacity - buf.len()) decreases each iteration.
+        while buf.len() < capacity {
+            buf.push(0);
+        }
+        Queue { buf, head: 0, len: 0 }
+    }
+
+    #[total]
+    pub fn push(&mut self, value: u64) -> bool
+        ensures {
+            (result ≡ true →
+                 specs.model self.new ≡ specs.model self.old ++ [ value ])
+            × (result ≡ false →
+                 specs.model self.new ≡ specs.model self.old
+                 × specs.size self.old ≡ specs.capacity self.old)
+            × specs.size self.new ≤ specs.capacity self.new
+            × specs.capacity self.new ≡ specs.capacity self.old
+            × specs.well_formed self.new
+        }
+    {
+        if self.len == self.buf.len() {
+            // Full: fail before any mutation, so the queue — slots,
+            // head, and count — is exactly as it was.
+            return false;
+        }
+        let tail = self.head + self.len;
+        let slot = if tail >= self.buf.len() { tail - self.buf.len() } else { tail };
+        self.buf.at_mut(slot) = value;
+        self.len += 1;
+        true
+    }
+
+    #[total]
+    pub fn pop(&mut self) -> Option<u64>
+        ensures {
+            (specs.model self.old ≡ x :: rest →
+                 result ≡ Some x × specs.model self.new ≡ rest)
+            × (specs.model self.old ≡ [] →
+                 result ≡ None × self.new ≡ self.old)
+            × specs.capacity self.new ≡ specs.capacity self.old
+            × specs.well_formed self.new
+        }
+    {
+        if self.len == 0 {
+            return None;
+        }
+        let value = *self.buf.at(self.head);
+        let next = self.head + 1;
+        self.head = if next == self.buf.len() { 0 } else { next };
+        self.len -= 1;
+        Some(value)
+    }
+
+    #[total]
+    pub fn peek(&self) -> Option<u64>
+        ensures {
+            (specs.model self.now ≡ x :: rest → result ≡ Some x)
+            × (specs.model self.now ≡ [] → result ≡ None)
+        }
+    {
+        if self.len == 0 {
+            None
+        } else {
+            Some(*self.buf.at(self.head))
+        }
+    }
+
+    #[total]
+    pub fn size(&self) -> usize
+        ensures {
+            result ≡ specs.size self.now
+            × result ≤ specs.capacity self.now
+        }
+    {
+        self.len
+    }
+}
+
+// The round-trip property, stated as a contract on a wrapper so
+// the proof obligation is visible in one place: pushing onto an
+// empty queue and immediately popping returns the pushed value
+// and leaves the queue empty. It composes push's and pop's
+// ensures clauses; the proof is two substitutions, not a search.
+#[total]
+pub fn push_pop_roundtrip(q: &mut Queue, value: u64) -> Option<u64>
+    requires { specs.model q.old ≡ [] }
+    ensures {
+        result ≡ Some value
+        × specs.model q.new ≡ []
+        × specs.well_formed q.new
+    }
+{
+    q.push(value);
+    q.pop()
+}

@@ -1,0 +1,78 @@
+-- Proof obligations for bounded-queue, in the guide's
+-- `needs`-record shape. Sketch of obligations and discharge
+-- routes; not yet machine-checked (see ../README.md, Status).
+-- Every obligation is listed so the pending machine check has a
+-- checklist; none is claimed discharged until AnTT accepts it.
+
+from RattleGenerated.Prelude use ThisTarget
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.bounded_queue.crate.needs as needs
+
+-- `new`: loop invariant — buf holds buf.len() zero slots and
+-- buf.len() ≤ capacity; measure (capacity - buf.len()) decreases.
+-- Exit: length buf ≡ capacity, head = 0 < capacity (the requires
+-- clause), len = 0, so model ≡ [] by seq's base case and
+-- well_formed holds by arithmetic.
+pub new {𝓁} : needs.new-needs {𝓁}
+
+new = record { returns = λ known. grind_qf }
+
+-- `push`: two branch families.
+-- - Full (len = capacity): the return precedes any mutation, so
+--   self.new ≡ self.old by construction and the model is
+--   unchanged; size old ≡ capacity old is the branch fact.
+-- - Room (len < capacity): the tail slot is head + len, reduced
+--   by one conditional subtraction. Obligations: (1) no overflow
+--   on head + len — from well_formed, head + len < 2 * capacity,
+--   and capacity is the length of an allocated Vec, so twice it
+--   fits in usize; this allocation bound is the one standard-
+--   library fact the proof relies on. (2) slot < capacity in both
+--   arms of the conditional, discharging at_mut's precondition
+--   (the verified-vec pattern). (3) the model equation: writing
+--   at the tail slot extends seq by one element at the end. This
+--   is the project's core lemma — seq with len+1 splits into seq
+--   with len plus the new last element, in both the wrapped and
+--   unwrapped cases — and it is an induction on len, not
+--   arithmetic. Stated here, not yet machine-checked.
+pub push {𝓁} : needs.push-needs {𝓁}
+
+push = record { returns = λ known. elim known.if-full.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+
+-- `pop`: two branch families.
+-- - Empty (len = 0): return precedes any mutation; model ≡ [] is
+--   seq's base case.
+-- - Non-empty: the value read is nth buf head, which is model’s
+--   head by seq's step case (head < capacity discharges `at`).
+--   Advancing head by one with wraparound and decrementing len
+--   turns seq buf head len into seq buf head' (len-1), which is
+--   exactly model's tail — again the seq recursion, one unfold.
+--   len -= 1 cannot underflow: the branch fact is len > 0.
+pub pop {𝓁} : needs.pop-needs {𝓁}
+
+pop = record { returns = λ known. elim known.if-empty.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+
+-- `peek`: model ≡ [] iff len = 0 (seq's base case plus
+-- well_formed's size ≡ length model); otherwise the value at
+-- head is model's head by one seq unfold. No mutation, so no
+-- frame obligation.
+pub peek {𝓁} : needs.peek-needs {𝓁}
+
+peek = record { returns = λ known. grind_qf }
+
+-- `size`: the result is len by definition; the bound is
+-- well_formed's third component.
+pub size {𝓁} : needs.size-needs {𝓁}
+
+size = record { returns = λ known. grind_qf }
+
+-- `push_pop_roundtrip`: composition, not search. push on an
+-- empty queue (model ≡ [], so size 0 < capacity by well_formed)
+-- returns true and model becomes [value]; pop then matches the
+-- x :: rest case with rest ≡ [], returning Some value and
+-- leaving model ≡ []. Two substitutions of the ensures clauses
+-- above.
+pub push_pop_roundtrip {𝓁} : needs.push_pop_roundtrip-needs {𝓁}
+
+push_pop_roundtrip = record { returns = λ known. grind_qf }

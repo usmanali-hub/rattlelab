@@ -1,0 +1,48 @@
+-- Contract vocabulary for bounded-queue, following the guide's
+-- specs/Lib.antt pattern. Contracts see mathematical values: the
+-- queue is the list of its elements in FIFO order (its model),
+-- never the ring buffer's slots. Reviewing `model` is reviewing
+-- the contract: if the model read slots in the wrong order, every
+-- ensures clause would prove the wrong queue correct.
+
+from Prim.Native.Nat use ℕ
+
+from std.List use length, nth
+
+abbrev pub capacity : Queue → ℕ
+
+capacity q = length q.buf
+
+abbrev pub size : Queue → ℕ
+
+size q = q.len
+
+-- The elements in FIFO order: buf[head], buf[head+1], ... wrapping
+-- at capacity, for len elements. Defined by recursion on the
+-- element count; the wraparound case in every proof is this
+-- recursion crossing the end of buf.
+abbrev pub model : Queue → List ℕ
+
+model q = seq q.buf q.head q.len (capacity q)
+
+abbrev pub seq : List ℕ → ℕ → ℕ → ℕ → List ℕ
+
+seq buf head 0 cap = []
+
+seq buf head (n + 1) cap =
+    nth buf head :: seq buf (if head + 1 ≡ cap then 0 else head + 1) n cap
+
+-- The ghost invariant every Queue carries: the buffer is
+-- non-empty, head names a real slot, and the count fits. `new`
+-- establishes it; `push` and `pop` preserve it; it discharges
+-- every index obligation (head and the computed tail slot are
+-- < capacity) and the no-overflow obligation on head + len
+-- (head + len < 2 * capacity, with capacity bounded by the
+-- allocation the Vec actually holds).
+abbrev pub well_formed : Queue → Prop
+
+well_formed q =
+    0 < capacity q
+    × q.head < capacity q
+    × size q ≤ capacity q
+    × size q ≡ length (model q)
