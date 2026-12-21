@@ -1,0 +1,82 @@
+-- Proof obligations for token-bucket, in the guide's
+-- `needs`-record shape. Sketch of obligations and discharge
+-- routes; not yet machine-checked (see ../README.md, Status).
+-- Every obligation is listed so the pending machine check has a
+-- checklist; none is claimed discharged until AnTT accepts it.
+
+from RattleGenerated.Prelude use ThisTarget
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.token_bucket.crate.needs as needs
+
+-- `new`: direct. tokens = capacity satisfies tokens ≤ capacity
+-- by equality; capacity and rate are positive by the requires
+-- clause, so well_formed holds by arithmetic. available at
+-- `now` unfolds to refilled capacity capacity rate 0, whose
+-- if-branch is capacity + rate * 0 ≤ capacity: true, giving
+-- capacity.
+pub new {𝓁} : needs.new-needs {𝓁}
+
+new = record { returns = λ known. grind_qf }
+
+-- `refill_level`: the project's arithmetic core. Two branches
+-- against refilled's definition, min(capacity, tokens +
+-- rate * elapsed):
+-- - elapsed > need / rate, where need = capacity - tokens:
+--   rate * elapsed > need (integer-division fact: elapsed >
+--   need / rate implies rate * elapsed > need), so tokens +
+--   rate * elapsed > capacity and refilled takes its else
+--   branch: capacity. The code returns capacity.
+-- - elapsed ≤ need / rate: rate * elapsed ≤ need, so tokens +
+--   rate * elapsed ≤ capacity and refilled takes its if branch.
+--   The same bound is the no-overflow obligation: the product
+--   is at most need ≤ capacity, and the sum at most capacity,
+--   both far inside u64. capacity - tokens cannot underflow
+--   (tokens ≤ capacity, the requires clause); the division
+--   cannot divide by zero (rate > 0, the requires clause).
+-- The two division facts are the only non-trivial steps; both
+-- are standard integer-arithmetic lemmas, stated here so the
+-- machine check has them on its list.
+pub refill_level {𝓁} : needs.refill_level-needs {𝓁}
+
+refill_level = record { returns = λ known. elim known.if-full.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+
+-- `available`: one unfold. now - last cannot underflow (the
+-- requires clause last ≤ now), so the u64 subtraction equals
+-- the ℕ subtraction in specs.available, and refill_level's
+-- ensures clause is exactly the goal. The two bounds are
+-- refill_level's other two ensures components. No mutation, so
+-- no frame obligation.
+pub available {𝓁} : needs.available-needs {𝓁}
+
+available = record { returns = λ known. grind_qf }
+
+-- `refill`: available's argument, then two assignments. The
+-- stored count becomes refill_level's result, which is
+-- specs.available self.old now by refill_level's ensures; the
+-- refill clock becomes now; capacity and rate are untouched
+-- fields. tokens old ≤ result and result ≤ capacity are
+-- refill_level's bounds, and result ≤ capacity is exactly
+-- well_formed's third component for the new state.
+pub refill {𝓁} : needs.refill-needs {𝓁}
+
+refill = record { returns = λ known. grind_qf }
+
+-- `try_acquire`: two branch families.
+-- - level < n: the return precedes any mutation, so
+--   self.new ≡ self.old by construction — failure atomicity,
+--   refill bookkeeping included. level is specs.available
+--   self.old now by refill_level's ensures, so the branch fact
+--   is the ensures clause's false arm.
+-- - level ≥ n: tokens becomes level - n, which cannot
+--   underflow by the branch fact, and last becomes now.
+--   tokens new ≡ specs.available self.old now - n is the same
+--   substitution; tokens new ≤ capacity follows from level ≤
+--   capacity (refill_level's bound) minus n. well_formed is
+--   preserved: capacity and rate untouched, count still fits.
+-- The success-iff direction needs no search: result is true in
+-- exactly the branch whose fact is n ≤ available.
+pub try_acquire {𝓁} : needs.try_acquire-needs {𝓁}
+
+try_acquire = record { returns = λ known. elim known.if-short.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }

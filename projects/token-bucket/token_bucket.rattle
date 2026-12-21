@@ -1,0 +1,177 @@
+// token-bucket: a rate limiter whose fairness rules are contracts.
+//
+// The contract, in plain English:
+// - Tokens stay in range: the token count is never negative and
+//   never above the capacity, after every operation.
+// - Refill is proportional and capped: refilling adds
+//   rate * elapsed_seconds tokens, but the count never rises
+//   above the capacity, and refill never removes tokens.
+// - Acquire is exact: `try_acquire(n)` succeeds if and only if
+//   at least n tokens are available (after refill), and on
+//   success the count drops by exactly n — no more, no less.
+// - Failure changes nothing: a failed `try_acquire` deducts
+//   nothing and leaves the bucket exactly as it was, refill
+//   bookkeeping included; elapsed time is not lost, it is still
+//   there for the next call.
+// - Time only moves forward: every operation takes `now` with
+//   the precondition that `now` is not earlier than the last
+//   refill time. A backwards clock is a caller error the
+//   contract refuses, not a case the code guesses at.
+//
+// Representation: the bucket stores the token count as of the
+// last committed refill (`tokens` at time `last`), not a live
+// count. The available count at any moment is computed from
+// those two fields by specs.available. Contracts talk about the
+// bucket through that model — the available count — and the
+// proof's job is to show the stored fields always realize it.
+// The ghost invariant (stated in specs/ as `well_formed`) is:
+// capacity > 0, rate > 0, tokens ≤ capacity. Together with the
+// monotonic-clock precondition it discharges every arithmetic
+// obligation below, which is what makes #[total] honest:
+// - `now - last` cannot underflow (the requires clause).
+// - `capacity - tokens` cannot underflow (well_formed).
+// - division by `rate` is safe (rate > 0), and the refill
+//   addition `rate * elapsed` is only taken in the branch where
+//   it is at most `capacity - tokens`, so it cannot overflow:
+//   the capped-add compares before it multiplies.
+// - `available - n` cannot underflow (the success branch fact).
+//
+// Contract style follows the Rattle guide: specs/ vocabulary,
+// self.old/self.new, #[total] for no-panic + termination.
+// https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md
+//
+// Status: written and reviewed against the guide. Machine-checking
+// needs the 32 GiB Rattle build; pending hardware. The same
+// contracts run today in ../../demos/token_bucket.py under
+// contractcheck (runtime checking, not proof). One honest
+// difference: this program counts whole tokens per whole second
+// (u64), while the Python demo uses exact rational arithmetic so
+// fractional rates and sub-second clocks check exactly; the
+// contract shape is the same.
+
+#[derive(Drop)]
+pub struct TokenBucket {
+    capacity: u64,
+    rate: u64,
+    tokens: u64,
+    last: u64,
+}
+
+impl TokenBucket {
+    // A new bucket starts full: a fresh limiter admits a full
+    // burst before it starts throttling.
+    #[total]
+    pub fn new(capacity: u64, rate: u64, now: u64) -> TokenBucket
+        requires { 0 < capacity × 0 < rate }
+        ensures {
+            specs.capacity result ≡ capacity
+            × specs.rate result ≡ rate
+            × specs.tokens result ≡ capacity
+            × specs.last result ≡ now
+            × specs.available result now ≡ capacity
+            × specs.well_formed result
+        }
+    {
+        TokenBucket { capacity, rate, tokens: capacity, last: now }
+    }
+
+    // Tokens available at `now`: the stored count plus refill
+    // for the elapsed time, capped at capacity. Pure: asking
+    // never changes the bucket.
+    #[total]
+    pub fn available(&self, now: u64) -> u64
+        requires { specs.last self.now ≤ now }
+        ensures {
+            result ≡ specs.available self.now now
+            × result ≤ specs.capacity self.now
+            × specs.tokens self.now ≤ result
+        }
+    {
+        refill_level(self.tokens, self.capacity, self.rate, now - self.last)
+    }
+
+    // Commit the refill: the stored count becomes the available
+    // count at `now` and the refill clock restarts there.
+    // Refill only ever adds, and never past capacity.
+    #[total]
+    pub fn refill(&mut self, now: u64) -> u64
+        requires { specs.last self.old ≤ now }
+        ensures {
+            result ≡ specs.available self.old now
+            × specs.tokens self.new ≡ result
+            × specs.last self.new ≡ now
+            × specs.tokens self.old ≤ result
+            × result ≤ specs.capacity self.new
+            × specs.capacity self.new ≡ specs.capacity self.old
+            × specs.rate self.new ≡ specs.rate self.old
+            × specs.well_formed self.new
+        }
+    {
+        let level = refill_level(self.tokens, self.capacity, self.rate, now - self.last);
+        self.tokens = level;
+        self.last = now;
+        level
+    }
+
+    // Take n tokens if at least n are available. Success commits
+    // the refill and deducts exactly n. Failure commits nothing:
+    // the bucket — stored count and refill clock alike — is
+    // exactly as it was, so no elapsed time is lost or double
+    // counted by a rejected request.
+    #[total]
+    pub fn try_acquire(&mut self, n: u64, now: u64) -> bool
+        requires { 0 < n × specs.last self.old ≤ now }
+        ensures {
+            (result ≡ true →
+                 n ≤ specs.available self.old now
+                 × specs.tokens self.new ≡ specs.available self.old now - n
+                 × specs.last self.new ≡ now)
+            × (result ≡ false →
+                 specs.available self.old now < n
+                 × self.new ≡ self.old)
+            × specs.tokens self.new ≤ specs.capacity self.new
+            × specs.capacity self.new ≡ specs.capacity self.old
+            × specs.rate self.new ≡ specs.rate self.old
+            × specs.well_formed self.new
+        }
+    {
+        let level = refill_level(self.tokens, self.capacity, self.rate, now - self.last);
+        if level < n {
+            // Not enough tokens: fail before any mutation, so the
+            // bucket is exactly as it was.
+            return false;
+        }
+        self.tokens = level - n;
+        self.last = now;
+        true
+    }
+}
+
+// The capped refill arithmetic, in one place so `available`,
+// `refill`, and `try_acquire` cannot disagree about it:
+// min(capacity, tokens + rate * elapsed), computed without ever
+// forming a product that could overflow. If the elapsed time is
+// enough to fill the bucket, answer capacity directly; otherwise
+// rate * elapsed < capacity - tokens ≤ capacity, so the product
+// and the sum both fit.
+#[total]
+fn refill_level(tokens: u64, capacity: u64, rate: u64, elapsed: u64) -> u64
+    requires { tokens ≤ capacity × 0 < rate }
+    ensures {
+        result ≡ specs.refilled tokens capacity rate elapsed
+        × tokens ≤ result
+        × result ≤ capacity
+    }
+{
+    let need = capacity - tokens;
+    if elapsed > need / rate {
+        // rate * elapsed > need: enough time has passed to
+        // refill completely, so the capped answer is capacity.
+        capacity
+    } else {
+        // elapsed ≤ need / rate here, so rate * elapsed ≤ need:
+        // neither the product nor tokens + product can overflow,
+        // and the sum is at most capacity.
+        tokens + rate * elapsed
+    }
+}

@@ -9,6 +9,9 @@ Rattle is a Rust-like language where functions carry `requires`/`ensures` contra
 | Project | Contract in one line |
 | --- | --- |
 | [bounded-queue](projects/bounded-queue/) | Push on a full queue fails and changes nothing; pop returns the oldest element; size never exceeds capacity; push-then-pop on an empty queue returns the pushed value; pop on empty fails and changes nothing. |
+| [token-bucket](projects/token-bucket/) | Tokens never negative, never above capacity; refill adds rate × elapsed, capped; acquire succeeds iff enough tokens and deducts exactly n; a failed acquire changes nothing; time never goes backwards. 7 contract clauses, runtime-checked. |
+
+bounded-queue is project 1 and token-bucket is project 2 of the three documented projects rattlelab needs before publishing; one more to go.
 
 Each project follows the Rattle crate layout (`src/`, `specs/`, `proofs/`) and its README states the contract in plain English, what the proof must show, and its honest status.
 
@@ -30,6 +33,7 @@ Nothing in this repo is machine-checked yet. The Rattle projects are written and
 
 ```bash
 python -m contractcheck check demos/bounded_queue.py
+python -m contractcheck check demos/token_bucket.py
 ```
 
 Real output:
@@ -56,13 +60,16 @@ Verdict: PASS — 7 of 7 examples passed
 Note: runtime checking covers the executions tried, not all inputs. This is not a proof.
 ```
 
-The wraparound example runs 2,000 interleaved push/pop operations on a capacity-4 ring buffer against a `collections.deque` oracle; the test suite stresses 5,000 operations at capacity 5 and shows a deliberately LIFO `pop` being caught by the FIFO clause. Tests: `pytest` — 18 passed.
+The wraparound example runs 2,000 interleaved push/pop operations on a capacity-4 ring buffer against a `collections.deque` oracle; the test suite stresses 5,000 operations at capacity 5 and shows a deliberately LIFO `pop` being caught by the FIFO clause.
+
+The token-bucket demo registers 7 contract clauses and passes 7 of 7 contract examples the same way. Its test suite runs a seeded property test — 30 trials × 200 random operations (clock advances, acquires, refills) against an independent reference model, exact `Fraction` arithmetic throughout — and shows a deliberately partial-deducting `try_acquire` being caught by the failure-atomicity clause. Tests: `pytest` — 32 passed.
 
 ## Quickstart
 
 ```bash
 python -m pytest                                     # contractcheck + demo tests
 python -m contractcheck check demos/bounded_queue.py # runtime-check the queue contract
+python -m contractcheck check demos/token_bucket.py  # runtime-check the limiter contract
 ```
 
 Python 3.11+, standard library only; pytest is the sole dev dependency. The Rattle projects need the Rattle toolchain (32 GiB RAM to build from source).
@@ -76,7 +83,7 @@ Python 3.11+, standard library only; pytest is the sole dev dependency. The Ratt
 ## Roadmap
 
 1. Build Rattle when hardware allows (32 GiB RAM); machine-check every project and publish the verdicts, including the axioms each proof uses.
-2. More projects in the same style: a saturating counter (clamps at its bounds, never wraps), a ring log (oldest entries overwritten in order, reads never torn), and a token bucket rate limiter (tokens never negative, refill never exceeds capacity).
+2. More projects in the same style: a saturating counter (clamps at its bounds, never wraps) and a ring log (oldest entries overwritten in order, reads never torn). The token bucket rate limiter from this list is done: [token-bucket](projects/token-bucket/).
 3. Contract exercises: small functions with one contract each, as a worked path from `requires`/`ensures` basics to frame properties.
 
 The flagship verified-code projects live in [verity](https://github.com/usmanali-hub/verity); rattlelab is the wider Rattle projects collection.

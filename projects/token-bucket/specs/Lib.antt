@@ -1,0 +1,64 @@
+-- Contract vocabulary for token-bucket, following the guide's
+-- specs/Lib.antt pattern. Contracts see mathematical values: the
+-- bucket is its available token count at a given time (its
+-- model), computed from the stored count, the refill rate, and
+-- the time since the last committed refill. Reviewing
+-- `available` is reviewing the contract: if it capped at the
+-- wrong bound or refilled at the wrong rate, every ensures
+-- clause would prove the wrong limiter correct.
+
+from Prim.Native.Nat use ℕ
+
+abbrev pub capacity : TokenBucket → ℕ
+
+capacity b = b.capacity
+
+abbrev pub rate : TokenBucket → ℕ
+
+rate b = b.rate
+
+-- The stored count: tokens as of the last committed refill.
+-- Not the live count; `available` is the live count.
+abbrev pub tokens : TokenBucket → ℕ
+
+tokens b = b.tokens
+
+-- The time of the last committed refill, in seconds.
+abbrev pub last : TokenBucket → ℕ
+
+last b = b.last
+
+-- The capped refill arithmetic over mathematical naturals:
+-- min(capacity, tokens + rate * elapsed). No overflow exists at
+-- this level; showing the u64 code in refill_level computes
+-- exactly this — comparing before multiplying — is the proof's
+-- arithmetic core.
+abbrev pub refilled : ℕ → ℕ → ℕ → ℕ → ℕ
+
+refilled tokens capacity rate elapsed =
+    if tokens + rate * elapsed ≤ capacity
+    then tokens + rate * elapsed
+    else capacity
+
+-- The model: tokens available at `now`. Only ever used under
+-- the monotonic-clock precondition (last b ≤ now); over ℕ the
+-- subtraction truncates, so a contract that dropped that
+-- precondition would silently talk about a different bucket —
+-- which is why every function below carries it in `requires`.
+abbrev pub available : TokenBucket → ℕ → ℕ
+
+available b now = refilled (tokens b) (capacity b) (rate b) (now - last b)
+
+-- The ghost invariant every TokenBucket carries: the capacity
+-- and the refill rate are positive, and the stored count fits.
+-- `new` establishes it; `refill` and `try_acquire` preserve
+-- it. It discharges the no-underflow obligation on
+-- capacity - tokens, the division-by-rate obligation in
+-- refill_level, and — with the monotonic-clock precondition —
+-- the no-underflow obligation on now - last.
+abbrev pub well_formed : TokenBucket → Prop
+
+well_formed b =
+    0 < capacity b
+    × 0 < rate b
+    × tokens b ≤ capacity b
