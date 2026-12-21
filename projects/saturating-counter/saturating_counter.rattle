@@ -1,0 +1,228 @@
+// saturating-counter: a bounded counter that clamps, never wraps.
+//
+// The contract, in plain English:
+// - The value is always within [0, MAX]: after every operation,
+//   0 ≤ value ≤ MAX. MAX never changes after construction.
+// - `add(n)` clamps at the top: the new value is
+//   min(old + n, MAX). Adding past the bound lands exactly on
+//   MAX, never beyond it and never wrapped around to a small
+//   number.
+// - `sub(n)` clamps at the bottom: the new value is
+//   max(old - n, 0). Subtracting past zero lands exactly on 0.
+// - Zero operations change nothing: `add(0)` and `sub(0)` leave
+//   the value exactly as it was.
+// - Add-then-subtract round-trips when nothing saturated: if
+//   old + n ≤ MAX (the add did not clamp), then `add(n)` followed
+//   by `sub(n)` returns the original value. The precondition is
+//   load-bearing: at MAX, `add(5)` then `sub(5)` gives MAX - 5,
+//   not MAX, because the add clamped and the clamped amount is
+//   gone. The round-trip wrapper below states the precondition
+//   rather than pretending the property holds unconditionally.
+// - Incrementing at MAX stays at MAX: `increment` on a full
+//   counter returns MAX. There is no wrap to 0, ever — that is
+//   the whole difference between saturating and modular
+//   arithmetic, and the contract states it as its own clause.
+//
+// Representation: two u64 fields, `max` and `value`. Contracts
+// talk about the counter through specs.value and specs.max and
+// the mathematical clamp functions specs.sat_add / specs.sat_sub,
+// never about the fields directly. The ghost invariant (stated in
+// specs/ as `well_formed`) is simply: value ≤ max. Together with
+// the branch facts in the two clamp helpers it discharges every
+// arithmetic obligation below, which is what makes #[total]
+// honest:
+// - `max - value` cannot underflow (well_formed).
+// - `value + n` is only formed in the branch where
+//   n ≤ max - value, so the sum is at most max and cannot
+//   overflow: the capped add compares before it adds.
+// - `value - n` is only formed in the branch where n ≤ value,
+//   so it cannot underflow.
+// Amounts `n` are u64, so "no negative amounts" is in the type;
+// the Python demo states it as a requires clause instead.
+//
+// Contract style follows the Rattle guide: specs/ vocabulary,
+// self.old/self.new, #[total] for no-panic + termination.
+// https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md
+//
+// Status: written and reviewed against the guide. Machine-checking
+// needs the 32 GiB Rattle build; pending hardware. The same
+// contracts run today in ../../demos/saturating_counter.py under
+// contractcheck (runtime checking, not proof). One honest
+// difference: amounts here are u64, so a single add is at most
+// 2^64 - 1; the Python demo's integers are unbounded, so its
+// large-add examples use amounts past u64. The contract shape —
+// bounds, clamp at both ends, zero no-ops, conditional
+// round-trip, no wrap at MAX — is the same in both.
+
+#[derive(Drop)]
+pub struct SaturatingCounter {
+    max: u64,
+    value: u64,
+}
+
+impl SaturatingCounter {
+    // A new counter starts at `initial`, which must already fit:
+    // the bound is a contract on the caller, not something the
+    // constructor silently clamps.
+    #[total]
+    pub fn new(max: u64, initial: u64) -> SaturatingCounter
+        requires { initial ≤ max }
+        ensures {
+            specs.value result ≡ initial
+            × specs.max result ≡ max
+            × specs.well_formed result
+        }
+    {
+        SaturatingCounter { max, value: initial }
+    }
+
+    // The current value, guaranteed in range. Pure: asking never
+    // changes the counter.
+    #[total]
+    pub fn value(&self) -> u64
+        ensures {
+            result ≡ specs.value self.now
+            × result ≤ specs.max self.now
+        }
+    {
+        self.value
+    }
+
+    // Add n, clamping at MAX: the new value is min(old + n, MAX).
+    // Returns the new value. add(0) is the n = 0 case of the same
+    // equation: min(old, MAX) is old, so nothing changes.
+    #[total]
+    pub fn add(&mut self, n: u64) -> u64
+        ensures {
+            result ≡ specs.sat_add (specs.value self.old) (specs.max self.old) n
+            × specs.value self.new ≡ result
+            × specs.value self.new ≤ specs.max self.new
+            × specs.max self.new ≡ specs.max self.old
+            × specs.well_formed self.new
+        }
+    {
+        let next = sat_add(self.value, self.max, n);
+        self.value = next;
+        next
+    }
+
+    // Subtract n, clamping at 0: the new value is max(old - n, 0).
+    // Returns the new value. sub(0) is the n = 0 case of the same
+    // equation: max(old, 0) is old, so nothing changes.
+    #[total]
+    pub fn sub(&mut self, n: u64) -> u64
+        ensures {
+            result ≡ specs.sat_sub (specs.value self.old) n
+            × specs.value self.new ≡ result
+            × specs.value self.new ≤ specs.max self.new
+            × specs.max self.new ≡ specs.max self.old
+            × specs.well_formed self.new
+        }
+    {
+        let next = sat_sub(self.value, n);
+        self.value = next;
+        next
+    }
+
+    // Add one, clamping at MAX. The no-wrap clause is stated
+    // explicitly: a counter already at MAX stays at MAX. A
+    // wrapping counter would return 0 here; this contract
+    // forbids it.
+    #[total]
+    pub fn increment(&mut self) -> u64
+        ensures {
+            result ≡ specs.sat_add (specs.value self.old) (specs.max self.old) 1
+            × (specs.value self.old ≡ specs.max self.old → result ≡ specs.max self.new)
+            × specs.value self.new ≡ result
+            × specs.max self.new ≡ specs.max self.old
+            × specs.well_formed self.new
+        }
+    {
+        let next = sat_add(self.value, self.max, 1);
+        self.value = next;
+        next
+    }
+
+    // Subtract one, clamping at 0: a counter already at 0 stays
+    // at 0.
+    #[total]
+    pub fn decrement(&mut self) -> u64
+        ensures {
+            result ≡ specs.sat_sub (specs.value self.old) 1
+            × (specs.value self.old ≡ 0 → result ≡ 0)
+            × specs.value self.new ≡ result
+            × specs.max self.new ≡ specs.max self.old
+            × specs.well_formed self.new
+        }
+    {
+        let next = sat_sub(self.value, 1);
+        self.value = next;
+        next
+    }
+}
+
+// The capped addition, in one place so `add` and `increment`
+// cannot disagree about it: min(max, value + n), computed
+// without ever forming a sum that could overflow. If n exceeds
+// the headroom max - value, answer max directly; otherwise
+// value + n ≤ max, so the sum fits.
+#[total]
+fn sat_add(value: u64, max: u64, n: u64) -> u64
+    requires { value ≤ max }
+    ensures {
+        result ≡ specs.sat_add value max n
+        × value ≤ result
+        × result ≤ max
+    }
+{
+    if n > max - value {
+        // n exceeds the headroom: the clamped answer is max.
+        // This branch is also the no-wrap guarantee — the result
+        // is max itself, not (value + n) reduced modulo anything.
+        max
+    } else {
+        // n ≤ max - value here, so value + n ≤ max: the sum
+        // cannot overflow, and it is the unclamped answer.
+        value + n
+    }
+}
+
+// The floored subtraction: max(value - n, 0). If n exceeds the
+// value, answer 0 directly; otherwise value - n cannot
+// underflow.
+#[total]
+fn sat_sub(value: u64, n: u64) -> u64
+    ensures {
+        result ≡ specs.sat_sub value n
+        × result ≤ value
+    }
+{
+    if n > value {
+        0
+    } else {
+        value - n
+    }
+}
+
+// The round-trip property, stated as a contract on a wrapper so
+// the proof obligation — and its precondition — are visible in
+// one place: adding n and then subtracting n returns the
+// original value, provided the add did not saturate
+// (value + n ≤ max). Without that precondition the property is
+// false: at MAX, add(5) clamps to MAX and sub(5) then gives
+// MAX - 5. Saturation loses the clamped amount by design; the
+// contract says exactly when the round-trip holds instead of
+// claiming it always does.
+#[total]
+pub fn add_sub_roundtrip(c: &mut SaturatingCounter, n: u64) -> u64
+    requires { specs.value c.old + n ≤ specs.max c.old }
+    ensures {
+        result ≡ specs.value c.old
+        × specs.value c.new ≡ specs.value c.old
+        × specs.max c.new ≡ specs.max c.old
+        × specs.well_formed c.new
+    }
+{
+    c.add(n);
+    c.sub(n)
+}

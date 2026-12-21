@@ -1,0 +1,107 @@
+-- Proof obligations for saturating-counter, in the guide's
+-- `needs`-record shape. Sketch of obligations and discharge
+-- routes; not yet machine-checked (see ../README.md, Status).
+-- Every obligation is listed so the pending machine check has a
+-- checklist; none is claimed discharged until AnTT accepts it.
+
+from RattleGenerated.Prelude use ThisTarget
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.saturating_counter.crate.needs as needs
+
+-- `new`: direct. value = initial and max = max, so well_formed
+-- (value ≤ max) is exactly the requires clause. No arithmetic
+-- obligations: the constructor forms no sum or difference.
+pub new {𝓁} : needs.new-needs {𝓁}
+
+new = record { returns = λ known. grind_qf }
+
+-- `sat_add`: the project's arithmetic core. Two branches
+-- against specs.sat_add's definition, min(max, value + n):
+-- - n > max - value: value + n > max (rearranging the branch
+--   fact; max - value is a genuine subtraction because
+--   value ≤ max, the requires clause), so specs.sat_add takes
+--   its else branch: max. The code returns max. This arm is
+--   the no-wrap guarantee: the result is max itself, and no
+--   modulo appears anywhere in the argument.
+-- - n ≤ max - value: value + n ≤ max, so specs.sat_add takes
+--   its if branch. The same bound is the no-overflow
+--   obligation: the sum is at most max, far inside u64.
+-- The bounds value ≤ result ≤ max follow from the same two
+-- cases. The zero case needs no separate argument: n = 0
+-- lands in the second branch (0 ≤ max - value) and returns
+-- value + 0 = value, which is the add(0) no-op clause.
+pub sat_add {𝓁} : needs.sat_add-needs {𝓁}
+
+sat_add = record { returns = λ known. elim known.if-clamp.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+
+-- `sat_sub`: two branches against specs.sat_sub's case split:
+-- - n > value: the definition's else branch gives 0; the code
+--   returns 0. No subtraction is formed, so no underflow
+--   obligation arises.
+-- - n ≤ value: the definition gives value - n; the branch
+--   fact is exactly the no-underflow obligation on the u64
+--   subtraction, so it equals the ℕ subtraction.
+-- result ≤ value is immediate in both arms. The zero case:
+-- n = 0 lands in the second branch and returns value - 0 =
+-- value, the sub(0) no-op clause.
+pub sat_sub {𝓁} : needs.sat_sub-needs {𝓁}
+
+sat_sub = record { returns = λ known. elim known.if-floor.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+
+-- `value`: one unfold. The result is the value field; the
+-- bound result ≤ max is well_formed. No mutation, so no frame
+-- obligation.
+pub value {𝓁} : needs.value-needs {𝓁}
+
+value = record { returns = λ known. grind_qf }
+
+-- `add`: one assignment. The stored value becomes sat_add's
+-- result, which is specs.sat_add (value old) (max old) n by
+-- sat_add's ensures; max is an untouched field; value new ≤
+-- max new is sat_add's upper bound, which is exactly
+-- well_formed for the new state. sat_add's requires clause
+-- (value ≤ max) is discharged by well_formed on the old state.
+pub add {𝓁} : needs.add-needs {𝓁}
+
+add = record { returns = λ known. grind_qf }
+
+-- `sub`: symmetric. The stored value becomes sat_sub's result;
+-- value new ≤ max new follows from result ≤ value old
+-- (sat_sub's bound) and well_formed on the old state; max is
+-- untouched.
+pub sub {𝓁} : needs.sub-needs {𝓁}
+
+sub = record { returns = λ known. grind_qf }
+
+-- `increment`: add's argument with n = 1, plus the no-wrap
+-- clause. If value old ≡ max old, then max - value = 0 < 1 =
+-- n, so sat_add takes its clamp branch and returns max: the
+-- counter stays at MAX rather than wrapping to 0. The clause
+-- is one branch fact, not a search.
+pub increment {𝓁} : needs.increment-needs {𝓁}
+
+increment = record { returns = λ known. grind_qf }
+
+-- `decrement`: sub's argument with n = 1, plus the floor
+-- clause. If value old ≡ 0, then n = 1 > value, so sat_sub
+-- takes its floor branch and returns 0.
+pub decrement {𝓁} : needs.decrement-needs {𝓁}
+
+decrement = record { returns = λ known. grind_qf }
+
+-- `add_sub_roundtrip`: composition, not search — and the
+-- precondition does the work. value old + n ≤ max old puts
+-- sat_add in its unclamped branch, so after `add` the value is
+-- value old + n exactly; then n ≤ value old + n puts sat_sub
+-- in its unclamped branch, giving (value old + n) - n =
+-- value old. Two substitutions of the ensures clauses above.
+-- The precondition cannot be dropped: without it, a counter
+-- at MAX with n = 5 is a counterexample (add clamps to MAX,
+-- sub gives MAX - 5), so any proof attempt without the
+-- precondition must fail — the obligation list records that
+-- the precondition is necessary, not decorative.
+pub add_sub_roundtrip {𝓁} : needs.add_sub_roundtrip-needs {𝓁}
+
+add_sub_roundtrip = record { returns = λ known. grind_qf }

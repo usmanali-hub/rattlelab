@@ -1,0 +1,60 @@
+-- Contract vocabulary for saturating-counter, following the
+-- guide's specs/Lib.antt pattern. Contracts see mathematical
+-- values: the counter is its current value and its bound, and
+-- the two clamp functions below are the whole semantics.
+-- Reviewing `sat_add` and `sat_sub` is reviewing the contract:
+-- if sat_add reduced modulo max + 1 instead of clamping, every
+-- ensures clause would prove a wrapping counter correct. The
+-- clamp-versus-wrap distinction lives in these two definitions.
+
+from Prim.Native.Nat use ℕ
+
+abbrev pub value : SaturatingCounter → ℕ
+
+value c = c.value
+
+abbrev pub max : SaturatingCounter → ℕ
+
+max c = c.max
+
+-- Saturating addition over mathematical naturals:
+-- min(max, value + n). No overflow exists at this level;
+-- showing the u64 code in sat_add computes exactly this —
+-- comparing n against the headroom before adding — is the
+-- proof's arithmetic core. Note what is not here: no modulo.
+-- The result is max itself when the sum would pass it, which
+-- is the no-wrap clause in definitional form.
+abbrev pub sat_add : ℕ → ℕ → ℕ → ℕ
+
+sat_add value max n =
+    if value + n ≤ max
+    then value + n
+    else max
+
+-- Saturating subtraction over mathematical naturals:
+-- max(value - n, 0), written as a case split so the clamp at
+-- zero is explicit rather than hidden in truncated subtraction.
+-- (Over ℕ, value - n already truncates at 0; the case split
+-- states the same function in the form the u64 code branches
+-- on, so the proof's two arms match the definition's two arms.)
+abbrev pub sat_sub : ℕ → ℕ → ℕ
+
+sat_sub value n =
+    if n ≤ value
+    then value - n
+    else 0
+
+-- The ghost invariant every SaturatingCounter carries: the
+-- value fits under the bound. `new` establishes it (its
+-- requires clause is exactly this); `add`, `sub`, `increment`,
+-- and `decrement` preserve it because sat_add's result is at
+-- most max by definition and sat_sub's result is at most the
+-- old value. It discharges the no-underflow obligation on
+-- max - value in sat_add. MAX itself needs no positivity
+-- condition: a counter with max = 0 is degenerate but honest —
+-- it sits at 0 and every operation leaves it there, and the
+-- contracts above say so without a special case.
+abbrev pub well_formed : SaturatingCounter → Prop
+
+well_formed c =
+    value c ≤ max c

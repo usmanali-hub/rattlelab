@@ -10,8 +10,9 @@ Rattle is a Rust-like language where functions carry `requires`/`ensures` contra
 | --- | --- |
 | [bounded-queue](projects/bounded-queue/) | Push on a full queue fails and changes nothing; pop returns the oldest element; size never exceeds capacity; push-then-pop on an empty queue returns the pushed value; pop on empty fails and changes nothing. |
 | [token-bucket](projects/token-bucket/) | Tokens never negative, never above capacity; refill adds rate × elapsed, capped; acquire succeeds iff enough tokens and deducts exactly n; a failed acquire changes nothing; time never goes backwards. 7 contract clauses, runtime-checked. |
+| [saturating-counter](projects/saturating-counter/) | Value always within [0, MAX]; add(n) gives min(old + n, MAX); sub(n) gives max(old − n, 0); add(0)/sub(0) change nothing; add-then-sub returns the original value when nothing saturated; increment at MAX stays at MAX, never wraps. 7 contract clauses, runtime-checked. |
 
-bounded-queue is project 1 and token-bucket is project 2 of the three documented projects rattlelab needs before publishing; one more to go.
+bounded-queue, token-bucket, and saturating-counter are the three documented projects rattlelab needs before publishing. That milestone is now reached: three documented Rattle projects, each with its contract runtime-checked today.
 
 Each project follows the Rattle crate layout (`src/`, `specs/`, `proofs/`) and its README states the contract in plain English, what the proof must show, and its honest status.
 
@@ -34,6 +35,7 @@ Nothing in this repo is machine-checked yet. The Rattle projects are written and
 ```bash
 python -m contractcheck check demos/bounded_queue.py
 python -m contractcheck check demos/token_bucket.py
+python -m contractcheck check demos/saturating_counter.py
 ```
 
 Real output:
@@ -62,14 +64,17 @@ Note: runtime checking covers the executions tried, not all inputs. This is not 
 
 The wraparound example runs 2,000 interleaved push/pop operations on a capacity-4 ring buffer against a `collections.deque` oracle; the test suite stresses 5,000 operations at capacity 5 and shows a deliberately LIFO `pop` being caught by the FIFO clause.
 
-The token-bucket demo registers 7 contract clauses and passes 7 of 7 contract examples the same way. Its test suite runs a seeded property test — 30 trials × 200 random operations (clock advances, acquires, refills) against an independent reference model, exact `Fraction` arithmetic throughout — and shows a deliberately partial-deducting `try_acquire` being caught by the failure-atomicity clause. Tests: `pytest` — 32 passed.
+The token-bucket demo registers 7 contract clauses and passes 7 of 7 contract examples the same way. Its test suite runs a seeded property test — 30 trials × 200 random operations (clock advances, acquires, refills) against an independent reference model, exact `Fraction` arithmetic throughout — and shows a deliberately partial-deducting `try_acquire` being caught by the failure-atomicity clause.
+
+The saturating-counter demo registers 7 contract clauses and passes 8 of 8 contract examples: clamping at both bounds, no wrap on an overflowing add, the add-then-sub round-trip under its no-saturation precondition (with the saturating counterexample shown honestly), zero operations as no-ops, and large adds landing exactly on MAX. Its test suite runs the same seeded property shape — 30 trials × 200 random operations (adds, subs, increments, decrements) against an independent reference model — and shows a deliberately wrapping (modulo) `add` being caught by the clamp clause. Tests: `pytest` — 48 passed.
 
 ## Quickstart
 
 ```bash
-python -m pytest                                     # contractcheck + demo tests
-python -m contractcheck check demos/bounded_queue.py # runtime-check the queue contract
-python -m contractcheck check demos/token_bucket.py  # runtime-check the limiter contract
+python -m pytest                                          # contractcheck + demo tests
+python -m contractcheck check demos/bounded_queue.py      # runtime-check the queue contract
+python -m contractcheck check demos/token_bucket.py       # runtime-check the limiter contract
+python -m contractcheck check demos/saturating_counter.py # runtime-check the counter contract
 ```
 
 Python 3.11+, standard library only; pytest is the sole dev dependency. The Rattle projects need the Rattle toolchain (32 GiB RAM to build from source).
@@ -83,7 +88,7 @@ Python 3.11+, standard library only; pytest is the sole dev dependency. The Ratt
 ## Roadmap
 
 1. Build Rattle when hardware allows (32 GiB RAM); machine-check every project and publish the verdicts, including the axioms each proof uses.
-2. More projects in the same style: a saturating counter (clamps at its bounds, never wraps) and a ring log (oldest entries overwritten in order, reads never torn). The token bucket rate limiter from this list is done: [token-bucket](projects/token-bucket/).
+2. More projects in the same style: a ring log (oldest entries overwritten in order, reads never torn). The token bucket rate limiter and the saturating counter from this list are done: [token-bucket](projects/token-bucket/) and [saturating-counter](projects/saturating-counter/).
 3. Contract exercises: small functions with one contract each, as a worked path from `requires`/`ensures` basics to frame properties.
 
 The flagship verified-code projects live in [verity](https://github.com/usmanali-hub/verity); rattlelab is the wider Rattle projects collection.
