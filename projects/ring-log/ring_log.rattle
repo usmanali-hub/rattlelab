@@ -1,0 +1,250 @@
+// ring-log: an append-only ring log with sequence numbers,
+// where overwriting is a contract, not a surprise.
+//
+// The contract, in plain English:
+// - Capacity is fixed: the log holds at most `capacity`
+//   entries, the capacity never changes after construction,
+//   and the length never exceeds it. Length is exactly
+//   min(next_seq, capacity).
+// - Sequence numbers strictly increase and are never reused:
+//   the first append returns 0, each later append returns one
+//   more than the previous append returned, and wraparound —
+//   an entry landing in a slot an older entry used — does not
+//   reuse the older entry's sequence number.
+// - The oldest retained sequence is max(0, next_seq -
+//   capacity): before the log first fills it is 0; after that
+//   it advances by one with every append.
+// - `read(seq)` returns the entry if and only if it has not
+//   been overwritten: exactly when oldest ≤ seq < next_seq.
+//   An overwritten sequence reads as None, never as the newer
+//   entry that reused its slot; a future sequence (seq ≥
+//   next_seq) also reads as None. Reading changes nothing.
+// - Entries come back in sequence order: `entries` returns
+//   the retained values oldest first, however many times the
+//   ring has wrapped and wherever the slots happen to lie.
+//
+// Representation: a ring buffer plus a counter. `buf` is
+// allocated once at the log's capacity; the entry with
+// sequence s lives in slot s % capacity; `next_seq` is the
+// sequence the next append will return, which is also the
+// total number of appends so far. There is no head pointer
+// and no stored length: both are derived from next_seq and
+// capacity by the formulas above, so they cannot disagree
+// with the counter. Contracts talk about the log through
+// specs.model — the retained values in sequence order — and
+// specs.oldest / specs.next_seq / specs.lookup, never about
+// slots directly. The ghost invariant (stated in specs/ as
+// `well_formed`) is: capacity > 0, length ≡ min(next_seq,
+// capacity), oldest + length ≡ next_seq, and the model holds
+// exactly `length` values. It discharges every index and
+// modulo obligation below, which is what makes #[total]
+// honest:
+// - no division by zero (capacity > 0, so seq % capacity is
+//   defined);
+// - no out-of-range slot (a remainder modulo capacity is
+//   below capacity by definition);
+// - no overflow on next_seq + 1 (append's requires clause:
+//   the sequence space is u64 and the caller must not append
+//   past its end — at one append per nanosecond that is
+//   roughly 585 years, but the contract states the bound
+//   instead of assuming it away).
+//
+// Contract style follows the Rattle guide: specs/ vocabulary,
+// self.old/self.new, #[total] for no-panic + termination.
+// https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md
+//
+// Status: written and reviewed against the guide. Machine-
+// checking needs the 32 GiB Rattle build; pending hardware.
+// The same contracts run today in ../../demos/ring_log.py
+// under contractcheck (runtime checking, not proof). Two
+// honest differences: sequence numbers here are u64, so
+// append carries the no-overflow requires clause above, while
+// the Python demo's integers are unbounded and need no such
+// clause; and `entries` here returns values in sequence
+// order (their sequences are oldest, oldest + 1, ... by the
+// contract), while the Python demo returns (sequence, value)
+// pairs so the order is visible in the value itself. The
+// contract shape — fixed capacity, strictly increasing
+// sequences, oldest = max(0, next_seq - capacity), read iff
+// retained, entries in sequence order — is the same in both.
+
+#[derive(Drop)]
+pub struct RingLog {
+    buf: Vec<u64>,
+    next_seq: u64,
+}
+
+impl RingLog {
+    // A new log is empty: no entries, oldest and next sequence
+    // both 0, length 0.
+    #[total]
+    pub fn new(capacity: usize) -> RingLog
+        requires { 0 < capacity }
+        ensures {
+            specs.model result ≡ []
+            × specs.capacity result ≡ capacity
+            × specs.next_seq result ≡ 0
+            × specs.oldest result ≡ 0
+            × specs.length result ≡ 0
+            × specs.well_formed result
+        }
+    {
+        let mut buf = Vec::new();
+        // Loop invariant and measure live in proofs/Lib.antt:
+        // buf holds `buf.len()` zero slots, and
+        // (capacity - buf.len()) decreases each iteration.
+        while buf.len() < capacity {
+            buf.push(0);
+        }
+        RingLog { buf, next_seq: 0 }
+    }
+
+    // Append a value, overwriting the oldest retained entry if
+    // the log is full, and return the new entry's sequence
+    // number. The returned sequence is the old next_seq and the
+    // new next_seq is one more, which together are the strictly
+    // increasing, never-reused clause: every sequence ever
+    // returned is below the current next_seq, and the next
+    // return is next_seq itself. The model equation splits on
+    // whether the log was full: not full, the model grows by
+    // one at the end; full, the oldest value falls off the
+    // front as the new one joins the back, and the length
+    // stays at capacity.
+    #[total]
+    pub fn append(&mut self, value: u64) -> u64
+        requires { specs.next_seq self.old < 18446744073709551615 }
+        ensures {
+            result ≡ specs.next_seq self.old
+            × specs.next_seq self.new ≡ specs.next_seq self.old + 1
+            × (specs.length self.old < specs.capacity self.old →
+                 specs.model self.new ≡ specs.model self.old ++ [ value ])
+            × (specs.length self.old ≡ specs.capacity self.old →
+                 specs.model self.new ≡
+                     specs.tail_or_empty (specs.model self.old) ++ [ value ])
+            × specs.length self.new ≤ specs.capacity self.new
+            × specs.oldest self.new ≡
+                 specs.oldest_of (specs.next_seq self.new) (specs.capacity self.new)
+            × specs.lookup self.new result ≡ Some value
+            × specs.capacity self.new ≡ specs.capacity self.old
+            × specs.well_formed self.new
+        }
+    {
+        let seq = self.next_seq;
+        // Slot seq % capacity: below capacity by the definition
+        // of remainder, and capacity > 0 by well_formed, so the
+        // modulo is defined and the slot is real. When the log
+        // is full this slot is the oldest entry's slot, because
+        // seq ≡ oldest + capacity there — overwriting the
+        // oldest is the same write, not a special case.
+        let slot = (seq % (self.buf.len() as u64)) as usize;
+        self.buf.at_mut(slot) = value;
+        self.next_seq = seq + 1;
+        seq
+    }
+
+    // The entry with sequence `seq`, if it is still retained.
+    // The range check is the contract: below the oldest
+    // retained sequence the entry has been overwritten and the
+    // answer is None — never the newer entry now sitting in
+    // that slot — and at or past next_seq the entry has not
+    // been written yet and the answer is also None. Pure:
+    // reading never changes the log.
+    #[total]
+    pub fn read(&self, seq: u64) -> Option<u64>
+        ensures {
+            result ≡ specs.lookup self.now seq
+            × (seq < specs.oldest self.now → result ≡ None)
+            × (specs.next_seq self.now ≤ seq → result ≡ None)
+        }
+    {
+        let oldest = oldest_of(self.next_seq, self.buf.len() as u64);
+        if seq < oldest || self.next_seq <= seq {
+            return None;
+        }
+        let slot = (seq % (self.buf.len() as u64)) as usize;
+        Some(*self.buf.at(slot))
+    }
+
+    // All retained values in sequence order, oldest first.
+    // The result list is the model itself; the sequences are
+    // oldest, oldest + 1, ..., next_seq - 1 by construction.
+    // Pure: asking never changes the log.
+    #[total]
+    pub fn entries(&self) -> Vec<u64>
+        ensures {
+            specs.list_of result ≡ specs.model self.now
+            × specs.length self.now ≤ specs.capacity self.now
+        }
+    {
+        let mut out = Vec::new();
+        let oldest = oldest_of(self.next_seq, self.buf.len() as u64);
+        let mut seq = oldest;
+        // Loop invariant and measure live in proofs/Lib.antt:
+        // out holds the model values for sequences
+        // oldest .. seq, and (next_seq - seq) decreases.
+        while seq < self.next_seq {
+            let slot = (seq % (self.buf.len() as u64)) as usize;
+            out.push(*self.buf.at(slot));
+            seq += 1;
+        }
+        out
+    }
+
+    // The oldest retained sequence: max(0, next_seq - capacity).
+    #[total]
+    pub fn oldest_seq(&self) -> u64
+        ensures {
+            result ≡ specs.oldest self.now
+            × result ≡ specs.oldest_of (specs.next_seq self.now)
+                          (specs.capacity self.now)
+        }
+    {
+        oldest_of(self.next_seq, self.buf.len() as u64)
+    }
+
+    // The sequence the next append will return.
+    #[total]
+    pub fn next_seq(&self) -> u64
+        ensures {
+            result ≡ specs.next_seq self.now
+        }
+    {
+        self.next_seq
+    }
+
+    // How many entries are retained: min(next_seq, capacity),
+    // so never more than the capacity.
+    #[total]
+    pub fn length(&self) -> usize
+        ensures {
+            result ≡ specs.length self.now
+            × result ≤ specs.capacity self.now
+        }
+    {
+        if self.next_seq < self.buf.len() as u64 {
+            self.next_seq as usize
+        } else {
+            self.buf.len()
+        }
+    }
+}
+
+// max(0, next_seq - capacity) without ever forming a negative
+// or an underflowing subtraction: if next_seq has not passed
+// the capacity the oldest retained sequence is still 0;
+// otherwise the difference is a genuine subtraction. One
+// helper so `read`, `entries`, and `oldest_seq` cannot
+// disagree about where the retained window starts.
+#[total]
+fn oldest_of(next_seq: u64, capacity: u64) -> u64
+    ensures {
+        result ≡ specs.oldest_of next_seq capacity
+        × result ≤ next_seq
+    }
+{
+    if next_seq <= capacity {
+        0
+    } else {
+        next_seq - capacity
+    }
+}

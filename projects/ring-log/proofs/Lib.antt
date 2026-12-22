@@ -1,0 +1,139 @@
+-- Proof obligations for ring-log, in the guide's
+-- `needs`-record shape. Sketch of obligations and discharge
+-- routes; not yet machine-checked (see ../README.md, Status).
+-- Every obligation is listed so the pending machine check has
+-- a checklist; none is claimed discharged until AnTT accepts
+-- it.
+
+from RattleGenerated.Prelude use ThisTarget
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.ring_log.crate.needs as needs
+
+-- `new`: loop invariant — buf holds buf.len() zero slots and
+-- buf.len() ≤ capacity; measure (capacity - buf.len())
+-- decreases. Exit: length buf ≡ capacity, next_seq = 0, so
+-- oldest ≡ oldest_of 0 capacity ≡ 0 and length ≡ 0 by the
+-- first arms of both definitions, model ≡ [] by
+-- entries_from's base case, and well_formed holds by
+-- arithmetic (0 < capacity is the requires clause).
+pub new {𝓁} : needs.new-needs {𝓁}
+
+new = record { returns = λ known. grind_qf }
+
+-- `oldest_of`: two branches against specs.oldest_of's
+-- definition, max(0, next_seq - capacity):
+-- - next_seq ≤ capacity: the definition's first arm gives 0;
+--   the code returns 0. No subtraction is formed, so no
+--   underflow obligation arises.
+-- - next_seq > capacity: the definition gives
+--   next_seq - capacity; the branch fact is exactly the
+--   no-underflow obligation on the u64 subtraction, so it
+--   equals the ℕ subtraction.
+-- result ≤ next_seq is immediate in both arms.
+pub oldest_of {𝓁} : needs.oldest_of-needs {𝓁}
+
+oldest_of = record { returns = λ known. elim known.if-clamp.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+
+-- `append`: the project's core. The returned sequence is the
+-- old next_seq by assignment and the new next_seq is one
+-- more; the requires clause (next_seq below the u64 maximum)
+-- is the no-overflow obligation on that + 1, and it is also
+-- what makes never-reused a theorem rather than a hope:
+-- every sequence ever returned is below next_seq, and this
+-- append returns next_seq itself. The slot write splits on
+-- fullness:
+-- - Not full (length old < capacity): next_seq old <
+--   capacity, so oldest old ≡ 0 and the write lands in slot
+--   next_seq old, past every retained slot. The model
+--   equation — entries_from with one more element at the
+--   end — is an induction on the retained count, the same
+--   shape as bounded-queue's push lemma. Arithmetic tactics
+--   alone do not close it, and this file says so.
+-- - Full (length old ≡ capacity): next_seq old ≡ oldest old
+--   + capacity, so next_seq old mod capacity ≡ oldest old
+--   mod capacity — the write lands exactly in the oldest
+--   entry's slot. That congruence is the wraparound fact the
+--   whole design rests on: overwriting the oldest is not a
+--   special case in the code, and the proof shows why it
+--   does not need to be. The model equation then is
+--   entries_from starting one sequence later with the new
+--   value at the end, which is tail_or_empty (model old) ++
+--   [value] — again the entries_from induction, plus the
+--   congruence to identify the overwritten slot.
+-- In both cases: slot < capacity is the remainder bound
+-- (capacity > 0 from well_formed discharges the modulo and
+-- at_mut's precondition, the verified-vec pattern); length
+-- new ≤ capacity and oldest new ≡ oldest_of (next_seq new)
+-- capacity are the definitions' case splits on next_seq
+-- new; lookup new result ≡ Some value because result is the
+-- newest sequence — oldest new ≤ result < next_seq new by
+-- the window equation — and the model's last element is the
+-- value just written, which is the model equation read at
+-- its final position.
+pub append {𝓁} : needs.append-needs {𝓁}
+
+append = record { returns = λ known. elim known.if-full.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+
+-- `read`: two branch families against specs.lookup.
+-- - Outside the window (seq < oldest, or next_seq ≤ seq):
+--   lookup's else arm gives None; the code returns None
+--   before touching buf. This is the overwritten-read
+--   clause: the slot may well hold a newer entry's value,
+--   and the proof obligation is that the code never looks
+--   at it — discharged by the branch order, not by anything
+--   about the slot's contents.
+-- - Inside the window (oldest ≤ seq < next_seq): lookup
+--   gives the model's element at position seq - oldest, and
+--   the code reads slot seq mod capacity. Identifying the
+--   two is one unfold of entries_from per position — the
+--   model's (seq - oldest)-th element is nth buf ((oldest +
+--   (seq - oldest)) mod capacity) ≡ nth buf (seq mod
+--   capacity) — an induction on seq - oldest, stated here,
+--   not yet machine-checked. Slot < capacity is the
+--   remainder bound; no mutation, so no frame obligation.
+pub read {𝓁} : needs.read-needs {𝓁}
+
+read = record { returns = λ known. elim known.if-outside.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+
+-- `entries`: loop invariant — out holds the model values for
+-- sequences oldest .. seq in order, i.e. list_of out is the
+-- first (seq - oldest) elements of entries_from buf oldest
+-- (length) capacity; measure (next_seq - seq) decreases, and
+-- seq ≤ next_seq is preserved because the loop only runs
+-- while seq < next_seq. Exit: seq ≡ next_seq, so out holds
+-- all `length` model values — oldest + length ≡ next_seq
+-- (well_formed) is what makes the loop count match the
+-- model's length exactly, neither stopping early nor reading
+-- a sequence past the newest. Each push reads slot seq mod
+-- capacity, below capacity by the remainder bound. The
+-- invariant's step is one entries_from unfold per iteration.
+pub entries {𝓁} : needs.entries-needs {𝓁}
+
+entries = record { returns = λ known. grind_qf }
+
+-- `oldest_seq`: one unfold. The result is oldest_of next_seq
+-- capacity by the helper's ensures, which is specs.oldest by
+-- definition. No mutation, so no frame obligation.
+pub oldest_seq {𝓁} : needs.oldest_seq-needs {𝓁}
+
+oldest_seq = record { returns = λ known. grind_qf }
+
+-- `next_seq`: the result is the field, which is specs.next_seq
+-- by definition.
+pub next_seq {𝓁} : needs.next_seq-needs {𝓁}
+
+next_seq = record { returns = λ known. grind_qf }
+
+-- `length`: two branches against specs.length_of. Below
+-- capacity the result is next_seq itself; at or past it, the
+-- result is capacity. The bound result ≤ capacity is the
+-- same case split. The cast in the first branch is safe
+-- because next_seq < capacity there and capacity is the
+-- length of an allocated Vec, so next_seq fits in usize —
+-- the allocation bound is the one standard-library fact this
+-- proof relies on, as in bounded-queue.
+pub length {𝓁} : needs.length-needs {𝓁}
+
+length = record { returns = λ known. elim known.if-below.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }

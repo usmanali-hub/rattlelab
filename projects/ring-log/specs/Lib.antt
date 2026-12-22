@@ -1,0 +1,127 @@
+-- Contract vocabulary for ring-log, following the guide's
+-- specs/Lib.antt pattern. Contracts see mathematical values:
+-- the log is its retained values in sequence order (its
+-- model), its next sequence number, and the derived oldest
+-- retained sequence — never the ring buffer's slots.
+-- Reviewing `oldest_of` and `lookup` is reviewing the
+-- contract: if oldest_of forgot the max with 0, every ensures
+-- clause would prove a log whose window starts before its
+-- first entry; if lookup dropped its range check, every
+-- clause would prove a log that hands back overwritten
+-- entries as if they were still there. The retained-window
+-- discipline lives in these definitions.
+
+from Prim.Native.Nat use ℕ
+
+from std.List use length, nth
+
+abbrev pub capacity : RingLog → ℕ
+
+capacity l = length l.buf
+
+abbrev pub next_seq : RingLog → ℕ
+
+next_seq l = l.next_seq
+
+-- The oldest retained sequence as a function of the two
+-- numbers that determine it: max(0, next_seq - capacity),
+-- written as a case split so the clamp at zero is explicit
+-- rather than hidden in truncated subtraction. (Over ℕ,
+-- next_seq - capacity already truncates at 0; the case split
+-- states the same function in the form the u64 code branches
+-- on, so the proof's two arms match the definition's two
+-- arms.) Before the log first fills, nothing has been
+-- overwritten and the oldest retained sequence is 0; after
+-- that, each append pushes it forward by one.
+abbrev pub oldest_of : ℕ → ℕ → ℕ
+
+oldest_of next capacity =
+    if next ≤ capacity
+    then 0
+    else next - capacity
+
+abbrev pub oldest : RingLog → ℕ
+
+oldest l = oldest_of (next_seq l) (capacity l)
+
+-- How many entries are retained: min(next_seq, capacity),
+-- again as the case split the code branches on. Length never
+-- exceeds capacity is this definition's second arm, not a
+-- separate hope.
+abbrev pub length_of : ℕ → ℕ → ℕ
+
+length_of next capacity =
+    if next ≤ capacity
+    then next
+    else capacity
+
+abbrev pub length : RingLog → ℕ
+
+length l = length_of (next_seq l) (capacity l)
+
+-- The retained values in sequence order: the values of
+-- sequences oldest, oldest + 1, ..., next_seq - 1, where the
+-- value of sequence s sits in slot s mod capacity. Defined
+-- by recursion on the retained count; the wraparound case in
+-- every proof is this recursion crossing the end of buf.
+abbrev pub model : RingLog → List ℕ
+
+model l = entries_from l.buf (oldest l) (length l) (capacity l)
+
+abbrev pub entries_from : List ℕ → ℕ → ℕ → ℕ → List ℕ
+
+entries_from buf start 0 cap = []
+
+entries_from buf start (n + 1) cap =
+    nth buf (start mod cap) :: entries_from buf (start + 1) n cap
+
+-- Reading by sequence, over the model: the entry is there
+-- exactly when oldest ≤ seq < next_seq, and then it is the
+-- model's element at position seq - oldest. Outside that
+-- window — overwritten below it, not yet written at or above
+-- it — the answer is None. The range check is in the
+-- definition, so a read that skipped it and went straight to
+-- the slot would not satisfy any ensures clause stated with
+-- lookup: it would return the newer entry that reused an
+-- overwritten sequence's slot.
+abbrev pub lookup : RingLog → ℕ → Option ℕ
+
+lookup l seq =
+    if oldest l ≤ seq × seq < next_seq l
+    then Some (nth (model l) (seq - oldest l))
+    else None
+
+-- The model with its oldest value dropped, for append's
+-- full-log equation. Total on the empty list so the equation
+-- needs no side condition, though append only takes that
+-- branch when the model holds `capacity` values and capacity
+-- is positive, so the list is never empty there.
+abbrev pub tail_or_empty : List ℕ → List ℕ
+
+tail_or_empty [] = []
+
+tail_or_empty (x :: rest) = rest
+
+-- A Vec<u64> seen as the mathematical list of its elements,
+-- so `entries` can promise its result list is the model.
+abbrev pub list_of : Vec ℕ → List ℕ
+
+list_of v = v
+
+-- The ghost invariant every RingLog carries: the buffer is
+-- non-empty, the retained count and the oldest sequence are
+-- the derived values, the window [oldest, next_seq) holds
+-- exactly `length` sequences, and the model holds exactly
+-- `length` values. `new` establishes it; `append` preserves
+-- it. It discharges every index obligation (seq mod capacity
+-- is below capacity, and capacity is positive so the modulo
+-- is defined) and pins the window arithmetic the read and
+-- entries proofs unfold: oldest + length ≡ next_seq is the
+-- one equation both directions of the read contract use.
+abbrev pub well_formed : RingLog → Prop
+
+well_formed l =
+    0 < capacity l
+    × length l ≡ length_of (next_seq l) (capacity l)
+    × oldest l + length l ≡ next_seq l
+    × length l ≡ length (model l)
