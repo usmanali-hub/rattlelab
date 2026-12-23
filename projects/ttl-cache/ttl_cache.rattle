@@ -1,0 +1,321 @@
+// ttl-cache: a capacity-bounded cache with per-entry expiry,
+// where an expired entry answering a get is a contract
+// violation, not a stale-read bug to find in production.
+//
+// The contract, in plain English:
+// - Capacity is fixed: the cache holds at most `capacity`
+//   stored entries, the capacity never changes after
+//   construction, and the stored size never exceeds it.
+// - An entry put at logical time `now` with time-to-live
+//   `ttl` expires at `now + ttl` and is live exactly while
+//   `now < expiry`. At `now == expiry` it is already expired.
+// - `get(key)` returns the value if and only if a live entry
+//   for `key` is stored. An expired entry reads as None,
+//   never as its stored value; an absent key also reads as
+//   None. A hit makes the entry most-recently-used without
+//   changing its value or expiry; an expired entry is dropped
+//   by the get that finds it dead.
+// - Overwriting a live key replaces its value and refreshes
+//   its expiry from the overwrite time, and makes it
+//   most-recently-used. Overwriting an expired key is a fresh
+//   insert: the dead entry is purged like any other.
+// - `put` purges every expired entry first. Only if the cache
+//   is still full of live entries and the key is new does it
+//   evict, and then it evicts the least-recently-used live
+//   entry and returns that entry's key; otherwise it returns
+//   None. An expired entry never causes a live one to be
+//   evicted.
+// - Time is an integer logical clock starting at 0. `advance`
+//   moves it forward by exactly the given delta and changes
+//   nothing else; time never goes backwards. Expiry is lazy:
+//   entries a jump carries past their expiry stay stored
+//   until a get or put touches them, but no get returns them.
+//
+// Representation: a Vec of entries in least- to
+// most-recently-used order, the fixed capacity, and the
+// logical clock. There is no hash map and no stored size:
+// lookup is a scan, recency is position, and size is derived
+// from the entries, so none of them can disagree with the
+// entries themselves. Contracts talk about the cache through
+// specs.model — the stored (key, value, expiry) triples in
+// recency order — and specs.put_model / specs.get_model /
+// specs.lookup, never about Vec indices. The ghost invariant
+// (stated in specs/ as `well_formed`) is: capacity > 0, the
+// model holds at most `capacity` entries, and no key appears
+// twice. It discharges every index obligation below, which is
+// what makes #[total] honest:
+// - no out-of-range index (scans stop at the Vec's length,
+//   and the eviction branch runs only when the kept entries
+//   number exactly `capacity`, which is positive, so a
+//   least-recently-used entry exists to evict);
+// - no overflow on `now + ttl` or `now + delta` (the requires
+//   clauses: times are u64 and the caller must not advance or
+//   set a ttl past the end of the clock — the contract states
+//   the bound instead of assuming it away).
+//
+// Contract style follows the Rattle guide: specs/ vocabulary,
+// self.old/self.new, #[total] for no-panic + termination.
+// https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md
+//
+// Status: written and reviewed against the guide. Machine-
+// checking needs the 32 GiB Rattle build; pending hardware.
+// The same contracts run today in ../../demos/ttl_cache.py
+// under contractcheck (runtime checking, not proof). One
+// honest difference: times here are u64, so `put` and
+// `advance` carry no-overflow requires clauses, while the
+// Python demo's integers are unbounded and need no such
+// clause. The contract shape — fixed capacity, live exactly
+// while now < expiry, expired never returned, overwrite
+// refreshes expiry, expired purged before any live LRU
+// eviction, logical time only forward — is the same in both.
+
+#[derive(Drop)]
+pub struct Entry {
+    key: u64,
+    value: u64,
+    expiry: u64,
+}
+
+#[derive(Drop)]
+pub struct TtlCache {
+    entries: Vec<Entry>,
+    capacity: usize,
+    now: u64,
+}
+
+impl TtlCache {
+    // A new cache is empty, at logical time 0, holding nothing
+    // live or stored.
+    #[total]
+    pub fn new(capacity: usize) -> TtlCache
+        requires { 0 < capacity }
+        ensures {
+            specs.model result ≡ []
+            × specs.capacity result ≡ capacity
+            × specs.now result ≡ 0
+            × specs.size result ≡ 0
+            × specs.well_formed result
+        }
+    {
+        TtlCache { entries: Vec::new(), capacity, now: 0 }
+    }
+
+    // Store value under key, live for ttl ticks from now.
+    // Expired entries are purged first, whatever their recency;
+    // overwriting a live key replaces value and expiry and
+    // refreshes recency; only a cache still full of live
+    // entries, receiving a new key, evicts — the
+    // least-recently-used live entry, whose key is returned.
+    // Every other put returns None. After a put, nothing
+    // expired is left stored and the entry just put is live.
+    #[total]
+    pub fn put(&mut self, key: u64, value: u64, ttl: u64) -> Option<u64>
+        requires {
+            0 < ttl
+            × specs.now self.old + ttl ≤ 18446744073709551615
+        }
+        ensures {
+            specs.model self.new ≡
+                specs.put_model (specs.model self.old)
+                    (specs.capacity self.old) (specs.now self.old)
+                    key value ttl
+            × result ≡
+                specs.evicted_of (specs.model self.old)
+                    (specs.capacity self.old) (specs.now self.old) key
+            × specs.lookup self.new key ≡ Some value
+            × specs.live_model self.new ≡ specs.model self.new
+            × specs.length_of_model self.new ≤ specs.capacity self.new
+            × specs.now self.new ≡ specs.now self.old
+            × specs.capacity self.new ≡ specs.capacity self.old
+            × specs.well_formed self.new
+        }
+    {
+        // Keep the live entries other than key, in recency
+        // order. This one pass is the purge, and dropping key
+        // here is what makes an overwrite land at the
+        // most-recently-used end when it is pushed back below.
+        let mut kept = Vec::new();
+        let mut i = 0;
+        // Loop invariant and measure live in proofs/Lib.antt:
+        // kept holds the live, non-key entries among the first
+        // i stored entries, and (entries.len() - i) decreases.
+        while i < self.entries.len() {
+            let entry = self.entries.at(i);
+            if self.now < entry.expiry && entry.key != key {
+                kept.push(Entry {
+                    key: entry.key,
+                    value: entry.value,
+                    expiry: entry.expiry,
+                });
+            }
+            i += 1;
+        }
+        // Still full means full of live entries and key was not
+        // among them (a live key was dropped above, leaving
+        // room): evict kept[0], the least-recently-used.
+        let mut evicted = None;
+        if kept.len() == self.capacity {
+            evicted = Some(kept.at(0).key);
+            let mut rest = Vec::new();
+            let mut j = 1;
+            while j < kept.len() {
+                let entry = kept.at(j);
+                rest.push(Entry {
+                    key: entry.key,
+                    value: entry.value,
+                    expiry: entry.expiry,
+                });
+                j += 1;
+            }
+            kept = rest;
+        }
+        kept.push(Entry { key, value, expiry: self.now + ttl });
+        self.entries = kept;
+        evicted
+    }
+
+    // The live value under key, if there is one. The expiry
+    // check is the contract: at or past expiry the answer is
+    // None — never the stored value — and the dead entry is
+    // dropped. A hit returns the value and moves the entry to
+    // most-recently-used, value and expiry untouched; a miss
+    // on an absent key changes nothing.
+    #[total]
+    pub fn get(&mut self, key: u64) -> Option<u64>
+        ensures {
+            result ≡ specs.lookup self.old key
+            × specs.model self.new ≡
+                specs.get_model (specs.model self.old)
+                    (specs.now self.old) key
+            × specs.now self.new ≡ specs.now self.old
+            × specs.capacity self.new ≡ specs.capacity self.old
+            × specs.well_formed self.new
+        }
+    {
+        let mut found = None;
+        let mut i = 0;
+        while i < self.entries.len() {
+            let entry = self.entries.at(i);
+            if entry.key == key {
+                found = Some(Entry {
+                    key: entry.key,
+                    value: entry.value,
+                    expiry: entry.expiry,
+                });
+            }
+            i += 1;
+        }
+        match found {
+            None => None,
+            Some(entry) => {
+                // Rebuild without key either way: a hit pushes
+                // the entry back at the most-recently-used end,
+                // an expired entry is simply gone.
+                let mut kept = Vec::new();
+                let mut j = 0;
+                while j < self.entries.len() {
+                    let stored = self.entries.at(j);
+                    if stored.key != key {
+                        kept.push(Entry {
+                            key: stored.key,
+                            value: stored.value,
+                            expiry: stored.expiry,
+                        });
+                    }
+                    j += 1;
+                }
+                if self.now < entry.expiry {
+                    kept.push(entry);
+                    self.entries = kept;
+                    Some(entry.value)
+                } else {
+                    self.entries = kept;
+                    None
+                }
+            }
+        }
+    }
+
+    // Move the logical clock forward by delta ticks and return
+    // the new time. Nothing else moves with it: entries the
+    // jump carries past their expiry stay stored until touched,
+    // but lookup already refuses them, because liveness is
+    // now < expiry and now only grows.
+    #[total]
+    pub fn advance(&mut self, delta: u64) -> u64
+        requires {
+            specs.now self.old + delta ≤ 18446744073709551615
+        }
+        ensures {
+            result ≡ specs.now self.old + delta
+            × specs.now self.new ≡ specs.now self.old + delta
+            × specs.model self.new ≡ specs.model self.old
+            × specs.capacity self.new ≡ specs.capacity self.old
+            × specs.well_formed self.new
+        }
+    {
+        self.now = self.now + delta;
+        self.now
+    }
+
+    // The live entries, least- to most-recently-used. Expired
+    // entries still stored are not in the result. Pure: asking
+    // never changes the cache, not even to purge the dead.
+    #[total]
+    pub fn live_entries(&self) -> Vec<Entry>
+        ensures {
+            specs.list_of result ≡ specs.live_model self.now
+            × specs.length_of_list (specs.list_of result)
+                ≤ specs.capacity self.now
+        }
+    {
+        let mut out = Vec::new();
+        let mut i = 0;
+        // Loop invariant and measure live in proofs/Lib.antt:
+        // out holds the live entries among the first i stored
+        // entries, and (entries.len() - i) decreases.
+        while i < self.entries.len() {
+            let entry = self.entries.at(i);
+            if self.now < entry.expiry {
+                out.push(Entry {
+                    key: entry.key,
+                    value: entry.value,
+                    expiry: entry.expiry,
+                });
+            }
+            i += 1;
+        }
+        out
+    }
+
+    // How many entries are live now: the live model's length,
+    // so never more than the capacity. Expired entries still
+    // stored do not count.
+    #[total]
+    pub fn size(&self) -> usize
+        ensures {
+            result ≡ specs.size self.now
+            × result ≤ specs.capacity self.now
+        }
+    {
+        let mut count = 0;
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.now < self.entries.at(i).expiry {
+                count += 1;
+            }
+            i += 1;
+        }
+        count
+    }
+
+    // The current logical time.
+    #[total]
+    pub fn now(&self) -> u64
+        ensures {
+            result ≡ specs.now self.now
+        }
+    {
+        self.now
+    }
+}

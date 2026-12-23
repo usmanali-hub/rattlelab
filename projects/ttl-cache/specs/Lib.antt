@@ -1,0 +1,203 @@
+-- Contract vocabulary for ttl-cache, following the guide's
+-- specs/Lib.antt pattern. Contracts see mathematical values:
+-- the cache is its stored (key, value, expiry) triples in
+-- least- to most-recently-used order (its model), its fixed
+-- capacity, and its logical clock — never Vec indices.
+-- Reviewing `live_at`, `lookup`, and `put_model` is reviewing
+-- the contract: if live_at used ≤ where it uses <, every
+-- ensures clause would prove a cache that answers at the
+-- expiry tick; if put_model evicted before purging, every
+-- clause would prove a cache that throws out a live entry
+-- while a dead one keeps its slot. The expiry and eviction
+-- discipline lives in these definitions.
+
+from Prim.Native.Nat use ℕ
+
+from std.List use length
+
+abbrev pub capacity : TtlCache → ℕ
+
+capacity c = c.capacity
+
+abbrev pub now : TtlCache → ℕ
+
+now c = c.now
+
+-- The stored entries as (key, value, expiry) triples, least-
+-- to most-recently-used. Expired entries may still be in the
+-- model: expiry is lazy, and `live_of` below is what separates
+-- stored from live.
+abbrev pub model : TtlCache → List (ℕ × ℕ × ℕ)
+
+model c = list_of c.entries
+
+-- A Vec<Entry> seen as the mathematical list of its triples,
+-- so `live_entries` can promise its result list is the live
+-- model.
+abbrev pub list_of : Vec Entry → List (ℕ × ℕ × ℕ)
+
+list_of v = v
+
+abbrev pub length_of_list : List (ℕ × ℕ × ℕ) → ℕ
+
+length_of_list entries = length entries
+
+abbrev pub length_of_model : TtlCache → ℕ
+
+length_of_model c = length (model c)
+
+-- Liveness, in one place: an entry is live at `now` exactly
+-- while now < expiry. At now ≡ expiry it is already expired.
+-- Every clause that says "expired entries are never returned"
+-- unfolds to this strict inequality.
+abbrev pub live_at : ℕ → (ℕ × ℕ × ℕ) → Prop
+
+live_at now (key, value, expiry) = now < expiry
+
+-- The live entries of a model at `now`, recency order kept.
+abbrev pub live_of : List (ℕ × ℕ × ℕ) → ℕ → List (ℕ × ℕ × ℕ)
+
+live_of [] now = []
+
+live_of (entry :: rest) now =
+    if live_at now entry
+    then entry :: live_of rest now
+    else live_of rest now
+
+abbrev pub live_model : TtlCache → List (ℕ × ℕ × ℕ)
+
+live_model c = live_of (model c) (now c)
+
+-- How many entries are live: the live model's length, never
+-- more than the capacity, because the live model is a
+-- sublist of the stored model and well_formed bounds that.
+abbrev pub size : TtlCache → ℕ
+
+size c = length (live_model c)
+
+-- The stored entry for a key, if any, live or expired.
+abbrev pub find_entry : List (ℕ × ℕ × ℕ) → ℕ → Option (ℕ × ℕ × ℕ)
+
+find_entry [] key = None
+
+find_entry ((stored_key, value, expiry) :: rest) key =
+    if stored_key ≡ key
+    then Some (stored_key, value, expiry)
+    else find_entry rest key
+
+-- Reading by key, over the model: the value is there exactly
+-- when a stored entry for the key is live at the cache's
+-- clock. Expired and absent both give None — the expiry check
+-- is in the definition, so a get that skipped it and returned
+-- the stored value would not satisfy any ensures clause
+-- stated with lookup.
+abbrev pub lookup : TtlCache → ℕ → Option ℕ
+
+lookup c key =
+    match find_entry (model c) key with
+    | Some (stored_key, value, expiry) →
+        if now c < expiry then Some value else None
+    | None → None
+
+-- The model with one key removed, recency order of the rest
+-- kept. Total whether or not the key is present.
+abbrev pub remove_key : List (ℕ × ℕ × ℕ) → ℕ → List (ℕ × ℕ × ℕ)
+
+remove_key [] key = []
+
+remove_key ((stored_key, value, expiry) :: rest) key =
+    if stored_key ≡ key
+    then remove_key rest key
+    else (stored_key, value, expiry) :: remove_key rest key
+
+-- What a get does to the model: a live hit moves its entry to
+-- the most-recently-used end, value and expiry untouched; an
+-- expired entry is dropped; an absent key changes nothing.
+abbrev pub get_model : List (ℕ × ℕ × ℕ) → ℕ → ℕ → List (ℕ × ℕ × ℕ)
+
+get_model entries now key =
+    match find_entry entries key with
+    | Some (stored_key, value, expiry) →
+        if now < expiry
+        then remove_key entries key ++ [ (stored_key, value, expiry) ]
+        else remove_key entries key
+    | None → entries
+
+-- The live entries other than one key: what a put starts
+-- from. This is the purge — every expired entry goes,
+-- whatever its recency — and dropping the put's own key here
+-- is what makes an overwrite a replacement at the
+-- most-recently-used end rather than a second entry.
+abbrev pub kept_for_put : List (ℕ × ℕ × ℕ) → ℕ → ℕ → List (ℕ × ℕ × ℕ)
+
+kept_for_put entries now key = remove_key (live_of entries now) key
+
+-- What a put does to the model. The kept entries come first;
+-- eviction happens only when they already number `capacity`
+-- — full of live entries, with the put's key not among them,
+-- since a live key was removed by kept_for_put and an expired
+-- one was purged — and then the head of the list, the
+-- least-recently-used live entry, is the one that goes. The
+-- new entry, expiring at now + ttl, joins at the
+-- most-recently-used end.
+abbrev pub put_model :
+    List (ℕ × ℕ × ℕ) → ℕ → ℕ → ℕ → ℕ → ℕ → List (ℕ × ℕ × ℕ)
+
+put_model entries capacity now key value ttl =
+    if length (kept_for_put entries now key) ≡ capacity
+    then tail_or_empty (kept_for_put entries now key)
+             ++ [ (key, value, now + ttl) ]
+    else kept_for_put entries now key ++ [ (key, value, now + ttl) ]
+
+-- Which key a put evicts, if any: the least-recently-used
+-- live entry's key in exactly the full-after-purge case
+-- above, and None otherwise — in particular, purging expired
+-- entries is not an eviction and reports None.
+abbrev pub evicted_of :
+    List (ℕ × ℕ × ℕ) → ℕ → ℕ → ℕ → Option ℕ
+
+evicted_of entries capacity now key =
+    if length (kept_for_put entries now key) ≡ capacity
+    then head_key (kept_for_put entries now key)
+    else None
+
+abbrev pub head_key : List (ℕ × ℕ × ℕ) → Option ℕ
+
+head_key [] = None
+
+head_key ((key, value, expiry) :: rest) = Some key
+
+-- The model with its least-recently-used entry dropped, for
+-- put_model's eviction arm. Total on the empty list so the
+-- equation needs no side condition, though put only takes
+-- that arm when the kept entries number `capacity` and
+-- capacity is positive, so the list is never empty there.
+abbrev pub tail_or_empty : List (ℕ × ℕ × ℕ) → List (ℕ × ℕ × ℕ)
+
+tail_or_empty [] = []
+
+tail_or_empty (entry :: rest) = rest
+
+-- No key stored twice. Without this, find_entry could return
+-- a stale twin of the entry a put just refreshed, and every
+-- clause would still hold of the wrong entry.
+abbrev pub no_dups : List (ℕ × ℕ × ℕ) → Prop
+
+no_dups [] = True
+
+no_dups ((key, value, expiry) :: rest) =
+    find_entry rest key ≡ None × no_dups rest
+
+-- The ghost invariant every TtlCache carries: the capacity is
+-- positive, the stored model fits in it, and keys are unique.
+-- `new` establishes it; `put`, `get`, and `advance` preserve
+-- it. It discharges the eviction branch's index obligation —
+-- kept entries numbering `capacity` with capacity positive
+-- means a least-recently-used entry exists — and pins the
+-- uniqueness every find_entry argument unfolds.
+abbrev pub well_formed : TtlCache → Prop
+
+well_formed c =
+    0 < capacity c
+    × length (model c) ≤ capacity c
+    × no_dups (model c)

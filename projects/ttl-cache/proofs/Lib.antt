@@ -1,0 +1,120 @@
+-- Proof obligations for ttl-cache, in the guide's
+-- `needs`-record shape. Sketch of obligations and discharge
+-- routes; not yet machine-checked (see ../README.md, Status).
+-- Every obligation is listed so the pending machine check has
+-- a checklist; none is claimed discharged until AnTT accepts
+-- it.
+
+from RattleGenerated.Prelude use ThisTarget
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.ttl_cache.crate.needs as needs
+
+-- `new`: the empty Vec's model is [] by list_of, capacity and
+-- clock are the constructor arguments, size is the length of
+-- live_of [] and so 0, and well_formed is the requires clause
+-- (0 < capacity) plus the empty list fitting anywhere and
+-- having no duplicate keys.
+pub new {𝓁} : needs.new-needs {𝓁}
+
+new = record { returns = λ known. grind_qf }
+
+-- `put`: the project's core. The keep-live-non-key scan is an
+-- induction on the stored entries: its invariant is that
+-- `kept` holds kept_for_put of the entries scanned so far —
+-- live_of's and remove_key's recursions compose entry by
+-- entry, and arithmetic tactics alone do not close the list
+-- equation. The eviction branch splits on kept.len():
+-- - Equal to capacity: kept is full of live entries and the
+--   put's key is not among them (a live key was dropped by
+--   the scan, an expired one purged), so this is a new key
+--   into a full cache. kept[0] exists because capacity > 0
+--   (well_formed), it is the least-recently-used entry by
+--   position, and the rebuild-from-index-1 loop is
+--   tail_or_empty by the same scan induction. The model
+--   equation is put_model's first arm; the returned key is
+--   evicted_of's head_key.
+-- - Below capacity: no eviction, the model equation is
+--   put_model's second arm, and the result is None as
+--   evicted_of states. This arm covers overwrites: a live
+--   key was dropped by the scan, so kept numbers at most
+--   capacity - 1 and the eviction branch cannot fire.
+-- In both arms: the pushed entry expires at now + ttl, which
+-- the requires clause keeps inside u64 and ttl > 0 puts
+-- strictly ahead of now, so lookup of the key afterwards is
+-- Some value — find_entry reaches the pushed entry because
+-- no_dups says no earlier entry carries the key, an induction
+-- on kept. Nothing expired is left stored: every kept entry
+-- passed the scan's now < expiry test and the new entry is
+-- live, so live_model ≡ model. Length stays within capacity
+-- by the branch split (kept at most capacity, one dropped
+-- before the push exactly when kept was capacity), and
+-- no_dups is preserved because the scan removed the key and
+-- kept a sublist of a no_dups list.
+pub put {𝓁} : needs.put-needs {𝓁}
+
+put = record { returns = λ known. elim known.if-full.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+
+-- `get`: the scan finds the key's entry or proves it absent,
+-- by induction on the stored entries against find_entry —
+-- no_dups is what makes "the entry" singular, so the last
+-- match the scan keeps is the only match there is. Three
+-- arms against specs.lookup and specs.get_model:
+-- - Absent: lookup's None arm; the model is untouched.
+-- - Present and live (now < expiry): lookup gives Some value;
+--   the rebuild-without-key loop is remove_key by the scan
+--   induction, and pushing the entry back is get_model's
+--   first arm. Value and expiry are the stored ones, so a
+--   hit refreshes recency only.
+-- - Present and expired (expiry ≤ now): lookup's else arm
+--   gives None — this branch order, checking expiry before
+--   returning the value, is the expired-never-returned
+--   clause — and the rebuild is get_model's second arm, the
+--   dead entry dropped.
+-- Length never grows (remove, then at most one push back)
+-- and no_dups is preserved by remove_key, so well_formed
+-- carries through.
+pub get {𝓁} : needs.get-needs {𝓁}
+
+get = record { returns = λ known. elim known.if-live.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+
+-- `advance`: the clock assignment is the whole body. The
+-- requires clause is the no-overflow obligation on
+-- now + delta; model, capacity, and well_formed are
+-- untouched because the entries Vec is. That entries the jump
+-- expires stay stored yet unreturnable is not this function's
+-- obligation: it follows from lookup's now < expiry test at
+-- the new, larger now, which is get's proof read at a later
+-- clock.
+pub advance {𝓁} : needs.advance-needs {𝓁}
+
+advance = record { returns = λ known. grind_qf }
+
+-- `live_entries`: loop invariant — out holds live_of of the
+-- stored entries scanned so far, in order; measure
+-- (entries.len() - i) decreases. Exit: out is the whole live
+-- model. The length bound is live_of being a sublist of the
+-- model (induction on the model) composed with well_formed's
+-- stored-length bound. No mutation, so no frame obligation.
+pub live_entries {𝓁} : needs.live_entries-needs {𝓁}
+
+live_entries = record { returns = λ known. grind_qf }
+
+-- `size`: the count loop is live_of's recursion with the
+-- entries replaced by their count — invariant: count is the
+-- length of live_of of the entries scanned so far. The bound
+-- is the same sublist argument as live_entries. The cast-free
+-- usize count cannot overflow: it never exceeds the stored
+-- length, which well_formed bounds by capacity, an allocated
+-- bound — the one standard-library fact this proof relies on,
+-- as in ring-log.
+pub size {𝓁} : needs.size-needs {𝓁}
+
+size = record { returns = λ known. grind_qf }
+
+-- `now`: the result is the field, which is specs.now by
+-- definition.
+pub now {𝓁} : needs.now-needs {𝓁}
+
+now = record { returns = λ known. grind_qf }
