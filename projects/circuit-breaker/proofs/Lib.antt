@@ -1,0 +1,126 @@
+-- Proof obligations for circuit-breaker, in the guide's
+-- `needs`-record shape. Sketch of obligations and discharge
+-- routes; not yet machine-checked (see ../README.md, Status).
+-- Every obligation is listed so the pending machine check has
+-- a checklist; none is claimed discharged until AnTT accepts
+-- it.
+
+from RattleGenerated.Prelude use ThisTarget
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.circuit_breaker.crate.needs as needs
+
+-- `new`: the model is the constructor tuple by definition,
+-- params are the arguments, and well_formed is the requires
+-- clauses (all three parameters positive) plus the closed
+-- arm at failures 0 — below any positive threshold, no
+-- episode, no opened_at.
+pub new {𝓁} : needs.new-needs {𝓁}
+
+new = record { returns = λ known. grind_qf }
+
+-- `try_acquire`: a case split on the state, arm for arm with
+-- specs.acquire_result and specs.acquire_model.
+-- - Closed: the regular in-flight count grows by one and
+--   nothing else moves; well_formed's closed arm is untouched
+--   because failures, trials, and opened_at are.
+-- - Open, cooldown not elapsed or a previous-episode trial
+--   still outstanding: the body returns None and assigns
+--   nothing, so the model equation is the identity arm. This
+--   is the reject-fast clause, and the trial-outstanding
+--   condition is what the half-open invariant
+--   (trial_in_flight ≤ trials_used, every trial in flight
+--   belonging to the current episode) rests on when the next
+--   episode starts.
+-- - Open, cooldown elapsed, no trial outstanding: the state
+--   assignment and trials_used = 1 are acquire_model's
+--   half-open arm; well_formed's half-open arm needs
+--   failures at the threshold (the open arm), 1 ≤ 1 ≤
+--   trial_limit (trial_limit positive), trial_in_flight
+--   after the increment still within trials_used (it was 0),
+--   and cooldown_elapsed, which is the branch condition.
+--   opened_at is Some in this arm because well_formed's open
+--   arm says so — that is what discharges the body's None
+--   arm as unreachable rather than a second rejection path.
+-- - Half-open, budget left: trials_used and trial_in_flight
+--   grow together, preserving trial_in_flight ≤ trials_used
+--   and trials_used ≤ trial_limit by the branch condition.
+-- - Half-open, budget spent: None and no assignment, the
+--   identity arm again — the trial-limit clause.
+-- allowed_transition is by the same case split: the only
+-- state assignment in the body is Open → HalfOpen.
+-- Arithmetic is increments bounded by well_formed and the
+-- branch conditions; no list induction anywhere in this
+-- project, which is what makes it a state-machine exercise
+-- rather than a data-structure one.
+pub try_acquire {𝓁} : needs.try_acquire-needs {𝓁}
+
+try_acquire = record { returns = λ known. elim known.if-cooldown.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+
+-- `record_success` / `record_failure`: a case split on
+-- (kind, state), arm for arm with specs.record_model's four
+-- definitions. The requires clause (a call of this kind
+-- outstanding) discharges the in-flight decrement in every
+-- arm — counts never go negative is that clause, not a
+-- runtime check. The four arms that move anything:
+-- - Trial success in half-open: the assignments are
+--   record_model's closing arm; well_formed's closed arm
+--   needs failures 0 below the positive threshold, trials 0,
+--   opened_at None — all assigned. trial_in_flight after the
+--   decrement may still be positive (other trials of the
+--   episode outstanding); the closed arm does not constrain
+--   it, and those trials become stragglers whose outcomes
+--   the trial arms outside half-open leave inert.
+-- - Trial failure in half-open: opened_at is assigned the
+--   current tick, so well_formed's open arm (opened_at ≤
+--   now) is an equality, and the fresh cooldown is counted
+--   from the failure because cooldown_elapsed reads this
+--   opened_at. Failures stay at the threshold, as the open
+--   arm requires.
+-- - Regular success in closed: failures reset to 0, below
+--   the threshold by positivity.
+-- - Regular failure in closed: failures grows by one from
+--   below the threshold (well_formed's closed arm), so it
+--   lands at most on the threshold, never past it; the
+--   equality branch is exactly record_model's opening arm,
+--   with opened_at the current tick.
+-- The remaining eight (kind, state, outcome) arms assign
+-- nothing but the decrement, which is record_model's
+-- straggler shape: a regular success does not close an open
+-- circuit and a regular failure does not restart its
+-- cooldown because those arms never touch state or
+-- opened_at. allowed_transition is by the case split: the
+-- only state assignments are HalfOpen → Closed, HalfOpen →
+-- Open, and Closed → Open.
+pub record_success {𝓁} : needs.record_success-needs {𝓁}
+
+record_success = record { returns = λ known. elim known.if-half-open.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+
+pub record_failure {𝓁} : needs.record_failure-needs {𝓁}
+
+record_failure = record { returns = λ known. elim known.if-threshold.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+
+-- `advance`: the clock assignment is the whole body. The
+-- requires clause is the no-overflow obligation on
+-- now + delta; state, counts, and opened_at are untouched,
+-- so well_formed carries through — its only clock-sensitive
+-- arms (opened_at ≤ now, cooldown_elapsed) are monotone in
+-- now. That a cooldown the jump passes does not half-open
+-- the circuit by itself is not this function's obligation:
+-- it follows from acquire_model being the only definition
+-- that produces HalfOpen, read at the new, larger now.
+pub advance {𝓁} : needs.advance-needs {𝓁}
+
+advance = record { returns = λ known. grind_qf }
+
+-- `state` / `now`: the result is the field, which is
+-- specs.state / specs.now by definition. No mutation, so no
+-- frame obligation.
+pub state {𝓁} : needs.state-needs {𝓁}
+
+state = record { returns = λ known. grind_qf }
+
+pub now {𝓁} : needs.now-needs {𝓁}
+
+now = record { returns = λ known. grind_qf }

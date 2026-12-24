@@ -13,8 +13,9 @@ Rattle is a Rust-like language where functions carry `requires`/`ensures` contra
 | [saturating-counter](projects/saturating-counter/) | Value always within [0, MAX]; add(n) gives min(old + n, MAX); sub(n) gives max(old − n, 0); add(0)/sub(0) change nothing; add-then-sub returns the original value when nothing saturated; increment at MAX stays at MAX, never wraps. 7 contract clauses, runtime-checked. |
 | [ring-log](projects/ring-log/) | Fixed capacity, length never above it; append returns a strictly increasing sequence number, never reused after wraparound; oldest retained sequence is max(0, next_seq − capacity); read(seq) returns the entry iff it has not been overwritten, None for overwritten and future sequences; entries in sequence order. 7 contract clauses, runtime-checked. |
 | [ttl-cache](projects/ttl-cache/) | Fixed capacity, stored size never above it; entry live exactly while now < expiry on an integer logical clock; get returns the value iff live, expired never returned; overwrite refreshes expiry; put purges expired first, then evicts least-recently-used only if still full; time only moves forward. 7 contract clauses, runtime-checked. |
+| [circuit-breaker](projects/circuit-breaker/) | Closed admits regular calls, threshold-th consecutive failure opens; open rejects fast, changing nothing, until the cooldown elapses; half-open admits at most the trial limit, trial success closes, trial failure re-opens with a fresh cooldown; straggler outcomes move nothing; counts never negative; only the specified transitions. 7 contract clauses, runtime-checked. |
 
-bounded-queue, token-bucket, and saturating-counter were the three documented projects rattlelab needed before publishing; that milestone is reached, and ring-log and ttl-cache are the fourth and fifth documented projects since. Each project's contract is runtime-checked today.
+bounded-queue, token-bucket, and saturating-counter were the three documented projects rattlelab needed before publishing; that milestone is reached, and ring-log, ttl-cache, and circuit-breaker are the fourth, fifth, and sixth documented projects since. Each project's contract is runtime-checked today.
 
 Each project carries its Rattle source with `specs/` and `proofs/` alongside it, and its README states the contract in plain English, what the proof must show, and its honest status.
 
@@ -40,6 +41,7 @@ python -m contractcheck check demos/token_bucket.py
 python -m contractcheck check demos/saturating_counter.py
 python -m contractcheck check demos/ring_log.py
 python -m contractcheck check demos/ttl_cache.py
+python -m contractcheck check demos/circuit_breaker.py
 ```
 
 Real output:
@@ -74,7 +76,9 @@ The saturating-counter demo registers 7 contract clauses and passes 8 of 8 contr
 
 The ring-log demo registers 7 contract clauses and passes 8 of 8 contract examples: sequence numbers strictly increasing through wraparound, overwritten entries reading as None rather than as the newer entry that reused the slot, boundary reads at the oldest and newest retained sequences, and entries in sequence order after multiple wraparounds. Its test suite runs a seeded property test — 30 trials × 300 random operations (appends, reads from long-overwritten to future sequences, entry listings) at capacities 1–8 against an independent list-based oracle, plus a 5,000-append run at capacity 4 — and shows a deliberately stale-reading `read` (straight to the slot, no retained-range check) being caught by the read clause.
 
-The ttl-cache demo registers 7 contract clauses and passes 8 of 8 contract examples: an entry answering one tick before expiry and missing at the expiry tick, overwrite refreshing expiry from the overwrite time, expired entries purged before any live least-recently-used entry is evicted, and a get hit refreshing recency without extending life. Its test suite runs a seeded property test — 40 trials × 250 random operations (10,000 operations: puts, gets, clock advances including jumps that expire everything) at capacities 1–5 against an independent dict-based oracle — and shows two deliberately broken variants, a `get` with no expiry check and a `put` evicting the most-recently-used entry, being caught by the get and put clauses. Tests: `pytest` — 84 passed.
+The ttl-cache demo registers 7 contract clauses and passes 8 of 8 contract examples: an entry answering one tick before expiry and missing at the expiry tick, overwrite refreshing expiry from the overwrite time, expired entries purged before any live least-recently-used entry is evicted, and a get hit refreshing recency without extending life. Its test suite runs a seeded property test — 40 trials × 250 random operations (10,000 operations: puts, gets, clock advances including jumps that expire everything) at capacities 1–5 against an independent dict-based oracle — and shows two deliberately broken variants, a `get` with no expiry check and a `put` evicting the most-recently-used entry, being caught by the get and put clauses. Tests: `pytest` — 104 passed.
+
+The circuit-breaker demo registers 7 contract clauses and passes 8 of 8 contract examples: the threshold-th consecutive failure opening the circuit (and a success resetting the run), open rejecting fast with the model unchanged until the cooldown tick itself admits the first trial, the half-open trial limit rejecting a third trial while two are outstanding, a trial failure re-opening with a fresh cooldown counted from the failure, and straggler outcomes moving nothing. Its test suite runs a seeded property test — 10,000 random event sequences of 6–14 events each (acquires, recorded successes and failures, clock advances) at failure thresholds 1–3, cooldowns 1–5, and trial limits 1–3 against an independent reference state machine, every state change checked against the allowed-transition set — and shows two deliberately broken variants, a half-open state admitting trials without limit and an open state ignoring the cooldown, being caught by the acquire clause.
 
 ## Quickstart
 
@@ -85,6 +89,7 @@ python -m contractcheck check demos/token_bucket.py       # runtime-check the li
 python -m contractcheck check demos/saturating_counter.py # runtime-check the counter contract
 python -m contractcheck check demos/ring_log.py           # runtime-check the ring log contract
 python -m contractcheck check demos/ttl_cache.py          # runtime-check the ttl cache contract
+python -m contractcheck check demos/circuit_breaker.py    # runtime-check the circuit breaker contract
 ```
 
 Python 3.11+, standard library only; pytest is the sole dev dependency. The Rattle projects need the Rattle toolchain (32 GiB RAM to build from source).

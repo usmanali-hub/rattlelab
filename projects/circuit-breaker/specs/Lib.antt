@@ -1,0 +1,311 @@
+-- Contract vocabulary for circuit-breaker, following the
+-- guide's specs/Lib.antt pattern. Contracts see mathematical
+-- values: the breaker is its model tuple (state, consecutive
+-- failures, trials used this episode, regular calls in
+-- flight, trial calls in flight, opened_at, logical now) and
+-- its three fixed parameters — never field layout. Reviewing
+-- `acquire_model` and `record_model` is reviewing the
+-- contract: if acquire_model admitted a trial before
+-- `opened_at + cooldown`, every ensures clause would prove a
+-- breaker that gives a recovering dependency no quiet period;
+-- if it admitted trials past `trial_limit`, every clause
+-- would prove a half-open state that lets the full traffic
+-- through. The transition discipline lives in these
+-- definitions.
+
+from Prim.Native.Nat use ℕ
+
+-- The three states and two call kinds, named so contracts
+-- can state transitions without reaching into the program.
+abbrev pub closed : State
+
+closed = Closed
+
+abbrev pub open : State
+
+open = Open
+
+abbrev pub half_open : State
+
+half_open = HalfOpen
+
+abbrev pub regular : CallKind
+
+regular = Regular
+
+abbrev pub trial : CallKind
+
+trial = Trial
+
+-- The fixed parameters: (failure_threshold, cooldown,
+-- trial_limit). Set at construction, never changed; every
+-- ensures clause states that.
+abbrev pub params : CircuitBreaker → (ℕ × ℕ × ℕ)
+
+params b = (b.failure_threshold, b.cooldown, b.trial_limit)
+
+abbrev pub state : CircuitBreaker → State
+
+state b = b.state
+
+abbrev pub now : CircuitBreaker → ℕ
+
+now b = b.now
+
+-- The model: everything about the breaker that can change.
+-- opened_at is None exactly when no cooldown is running
+-- (closed); in open and half-open it is the tick the circuit
+-- last opened, which is where the cooldown is counted from.
+abbrev pub model :
+    CircuitBreaker → (State × ℕ × ℕ × ℕ × ℕ × Option ℕ × ℕ)
+
+model b =
+    ( b.state, b.failures, b.trials_used, b.regular_in_flight
+    , b.trial_in_flight, b.opened_at, b.now )
+
+-- How many calls of a kind are outstanding. Recording a kind
+-- requires this to be positive, which is what keeps the
+-- in-flight counts from ever going negative: only an admitted
+-- call can be recorded, under the kind it was admitted as.
+abbrev pub in_flight_for : CircuitBreaker → CallKind → ℕ
+
+in_flight_for b Regular = b.regular_in_flight
+
+in_flight_for b Trial = b.trial_in_flight
+
+-- The cooldown has elapsed exactly when the clock has
+-- reached opened_at + cooldown. At that tick a trial is
+-- admitted; one tick earlier it is not. There is no grace
+-- tick and no rounding: time is integer ticks.
+abbrev pub cooldown_elapsed : CircuitBreaker → Prop
+
+cooldown_elapsed b =
+    match b.opened_at with
+    | Some opened_at → opened_at + b.cooldown ≤ b.now
+    | None → False
+
+-- What an acquire returns, by state:
+-- - closed admits a regular call;
+-- - open admits the first trial only once the cooldown has
+--   elapsed and no trial from the previous episode is still
+--   outstanding — otherwise it rejects;
+-- - half-open admits a trial only while the episode's trial
+--   budget lasts — otherwise it rejects.
+-- Rejection is None, and acquire_model below makes it change
+-- nothing: that pair of facts is "rejects fast".
+abbrev pub acquire_result : CircuitBreaker → Option CallKind
+
+acquire_result b =
+    match b.state with
+    | Closed → Some Regular
+    | Open →
+        if cooldown_elapsed b
+        then
+            if b.trial_in_flight ≡ 0
+            then Some Trial
+            else None
+        else None
+    | HalfOpen →
+        if b.trials_used < b.trial_limit
+        then Some Trial
+        else None
+
+-- What an acquire does to the model, arm for arm with
+-- acquire_result: an admitted call joins its kind's
+-- in-flight count; the open → half-open arm starts the
+-- episode with one trial used; a rejected acquire is the
+-- identity on the model.
+abbrev pub acquire_model :
+    CircuitBreaker → (State × ℕ × ℕ × ℕ × ℕ × Option ℕ × ℕ)
+
+acquire_model b =
+    match b.state with
+    | Closed →
+        ( Closed, b.failures, b.trials_used
+        , b.regular_in_flight + 1, b.trial_in_flight
+        , b.opened_at, b.now )
+    | Open →
+        if cooldown_elapsed b
+        then
+            if b.trial_in_flight ≡ 0
+            then
+                ( HalfOpen, b.failures, 1
+                , b.regular_in_flight, b.trial_in_flight + 1
+                , b.opened_at, b.now )
+            else model b
+        else model b
+    | HalfOpen →
+        if b.trials_used < b.trial_limit
+        then
+            ( HalfOpen, b.failures, b.trials_used + 1
+            , b.regular_in_flight, b.trial_in_flight + 1
+            , b.opened_at, b.now )
+        else model b
+
+-- What recording an outcome does to the model. The recorded
+-- call leaves flight first — the requires clause (a call of
+-- this kind outstanding) is what makes the subtraction
+-- exact. Then exactly four (state, kind, outcome)
+-- combinations move anything else:
+-- - half-open trial success closes: failures reset, episode
+--   over, opened_at cleared;
+-- - half-open trial failure re-opens: episode over, and
+--   opened_at is this tick, so the fresh cooldown is counted
+--   from the failure;
+-- - closed regular success resets the failure count;
+-- - closed regular failure adds one, opening the circuit at
+--   this tick exactly when the count reaches the threshold.
+-- Every other combination is a straggler — a call admitted in
+-- an earlier state completing after the state moved on — and
+-- the model says it moves nothing beyond leaving flight: a
+-- regular success does not close an open circuit, a regular
+-- failure does not restart the cooldown, a trial outcome
+-- outside half-open decides nothing.
+abbrev pub record_model :
+    CircuitBreaker → CallKind → Bool
+    → (State × ℕ × ℕ × ℕ × ℕ × Option ℕ × ℕ)
+
+record_model b Regular true =
+    match b.state with
+    | Closed →
+        ( Closed, 0, b.trials_used
+        , b.regular_in_flight - 1, b.trial_in_flight
+        , b.opened_at, b.now )
+    | Open →
+        ( Open, b.failures, b.trials_used
+        , b.regular_in_flight - 1, b.trial_in_flight
+        , b.opened_at, b.now )
+    | HalfOpen →
+        ( HalfOpen, b.failures, b.trials_used
+        , b.regular_in_flight - 1, b.trial_in_flight
+        , b.opened_at, b.now )
+
+record_model b Regular false =
+    match b.state with
+    | Closed →
+        if b.failures + 1 ≡ b.failure_threshold
+        then
+            ( Open, b.failures + 1, b.trials_used
+            , b.regular_in_flight - 1, b.trial_in_flight
+            , Some b.now, b.now )
+        else
+            ( Closed, b.failures + 1, b.trials_used
+            , b.regular_in_flight - 1, b.trial_in_flight
+            , b.opened_at, b.now )
+    | Open →
+        ( Open, b.failures, b.trials_used
+        , b.regular_in_flight - 1, b.trial_in_flight
+        , b.opened_at, b.now )
+    | HalfOpen →
+        ( HalfOpen, b.failures, b.trials_used
+        , b.regular_in_flight - 1, b.trial_in_flight
+        , b.opened_at, b.now )
+
+record_model b Trial true =
+    match b.state with
+    | HalfOpen →
+        ( Closed, 0, 0
+        , b.regular_in_flight, b.trial_in_flight - 1
+        , None, b.now )
+    | Closed →
+        ( Closed, b.failures, b.trials_used
+        , b.regular_in_flight, b.trial_in_flight - 1
+        , b.opened_at, b.now )
+    | Open →
+        ( Open, b.failures, b.trials_used
+        , b.regular_in_flight, b.trial_in_flight - 1
+        , b.opened_at, b.now )
+
+record_model b Trial false =
+    match b.state with
+    | HalfOpen →
+        ( Open, b.failures, 0
+        , b.regular_in_flight, b.trial_in_flight - 1
+        , Some b.now, b.now )
+    | Closed →
+        ( Closed, b.failures, b.trials_used
+        , b.regular_in_flight, b.trial_in_flight - 1
+        , b.opened_at, b.now )
+    | Open →
+        ( Open, b.failures, b.trials_used
+        , b.regular_in_flight, b.trial_in_flight - 1
+        , b.opened_at, b.now )
+
+-- What advancing the clock does to the model: the clock, and
+-- only the clock. An open circuit whose cooldown the jump
+-- passes stays open in the model until an acquire moves it,
+-- because acquire_model is the only definition that produces
+-- HalfOpen.
+abbrev pub advance_model :
+    CircuitBreaker → ℕ
+    → (State × ℕ × ℕ × ℕ × ℕ × Option ℕ × ℕ)
+
+advance_model b delta =
+    ( b.state, b.failures, b.trials_used, b.regular_in_flight
+    , b.trial_in_flight, b.opened_at, b.now + delta )
+
+-- The only state changes there are. Every mutating ensures
+-- clause carries this, so "transitions only as specified" is
+-- a clause, not a hope: closed may open, open may half-open,
+-- half-open may close or re-open, and nothing else — in
+-- particular open never goes straight to closed, and closed
+-- never goes straight to half-open.
+abbrev pub allowed_transition : State → State → Prop
+
+allowed_transition Closed Closed = True
+
+allowed_transition Closed Open = True
+
+allowed_transition Open Open = True
+
+allowed_transition Open HalfOpen = True
+
+allowed_transition HalfOpen HalfOpen = True
+
+allowed_transition HalfOpen Closed = True
+
+allowed_transition HalfOpen Open = True
+
+allowed_transition Closed HalfOpen = False
+
+allowed_transition Open Closed = False
+
+-- The ghost invariant every CircuitBreaker carries:
+-- parameters positive; failures never above the threshold;
+-- trials used never above the trial limit; and each state
+-- carrying exactly the counts it means. Closed is below the
+-- threshold (reaching it is what opens), with no episode and
+-- no opened_at. Open is at the threshold, episode over,
+-- opened_at set and not in the future. Half-open is at the
+-- threshold with 1..=trial_limit trials used, every trial in
+-- flight belonging to the current episode, and the cooldown
+-- already elapsed. `new` establishes it; try_acquire,
+-- record_success, record_failure, and advance preserve it.
+-- It is what makes the threshold an equality the failure
+-- count lands on rather than jumps past, and what makes
+-- opened_at present exactly where the cooldown arithmetic
+-- needs it.
+abbrev pub well_formed : CircuitBreaker → Prop
+
+well_formed b =
+    0 < b.failure_threshold
+    × 0 < b.cooldown
+    × 0 < b.trial_limit
+    × b.failures ≤ b.failure_threshold
+    × b.trials_used ≤ b.trial_limit
+    × match b.state with
+      | Closed →
+          b.failures < b.failure_threshold
+          × b.trials_used ≡ 0
+          × b.opened_at ≡ None
+      | Open →
+          b.failures ≡ b.failure_threshold
+          × b.trials_used ≡ 0
+          × match b.opened_at with
+            | Some opened_at → opened_at ≤ b.now
+            | None → False
+      | HalfOpen →
+          b.failures ≡ b.failure_threshold
+          × 1 ≤ b.trials_used
+          × b.trial_in_flight ≤ b.trials_used
+          × cooldown_elapsed b

@@ -1,0 +1,364 @@
+// circuit-breaker: a circuit breaker (closed / open /
+// half-open), where admitting a call the contract says to
+// reject — during the cooldown, or past the half-open trial
+// limit — is a contract violation, not a resilience bug to
+// find during an outage.
+//
+// The contract, in plain English:
+// - Three states, no other transitions: closed → open (the
+//   threshold-th consecutive regular failure), open →
+//   half-open (the first acquire at or after the cooldown),
+//   half-open → closed (a trial success), half-open → open
+//   (a trial failure). Every other operation leaves the
+//   state where it was.
+// - Closed admits regular calls. A regular success resets
+//   the consecutive-failure count to 0; a regular failure
+//   adds one; the failure that reaches `failure_threshold`
+//   opens the circuit at the current logical time.
+// - Open rejects every acquire fast and changes nothing
+//   until the cooldown has elapsed: no trial before
+//   `opened_at + cooldown`, and the acquire at that tick
+//   exactly is admitted as the first trial. A new half-open
+//   episode also waits until no trial from the previous
+//   episode is still outstanding, so a trial outcome in
+//   half-open always belongs to the current episode.
+// - Half-open admits at most `trial_limit` trial calls in
+//   the episode; further acquires are rejected and change
+//   nothing. A trial success closes the circuit and resets
+//   the failure count; a trial failure re-opens it with a
+//   fresh cooldown counted from the failure, and the next
+//   episode gets a fresh trial budget.
+// - Outcomes are recorded under the kind of call that was
+//   admitted (regular or trial), and only a kind with a call
+//   outstanding can be recorded, so in-flight counts never
+//   go negative. A straggler — a call admitted in an earlier
+//   state completing after the state moved on — leaves
+//   flight and moves nothing: a regular success does not
+//   close an open circuit, a regular failure does not
+//   restart the cooldown, a trial outcome outside half-open
+//   decides nothing.
+// - Counts are bounded: failures never above the threshold,
+//   trials used never above the trial limit. Time is an
+//   integer logical clock starting at 0; `advance` moves it
+//   forward by exactly the given delta and changes nothing
+//   else. A cooldown an advance jumps past takes effect at
+//   the next acquire, not by itself.
+//
+// Representation: the state, the three fixed parameters, the
+// consecutive-failure count, trials used this episode, the
+// two in-flight counts, when the circuit opened, and the
+// logical clock — no derived field that could disagree with
+// the rest. Contracts talk about the breaker through
+// specs.model — the (state, failures, trials_used,
+// regular_in_flight, trial_in_flight, opened_at, now) tuple
+// — and specs.acquire_model / specs.record_model, never
+// about field layout. The ghost invariant (stated in specs/
+// as `well_formed`) is: parameters positive, failures within
+// the threshold, trials used within the limit, in-flight
+// counts non-negative, and each state carrying exactly the
+// counts it means (closed: below threshold, no episode, no
+// opened_at; open: at threshold, episode over, opened_at
+// set; half-open: at threshold, 1..=trial_limit trials used,
+// cooldown elapsed). It discharges every arithmetic
+// obligation below, which is what makes #[total] honest:
+// - no underflow on the in-flight decrements (the requires
+//   clauses: only a kind with a call outstanding can be
+//   recorded);
+// - no overflow on `now + delta` or `opened_at + cooldown`
+//   (the requires clause on advance keeps the clock inside
+//   u64, and opened_at + cooldown is bounded by the clock
+//   the opening happened on plus a cooldown the constructor
+//   and advance clauses keep inside u64 — the contract
+//   states the bound instead of assuming it away);
+// - the failure count reaching the threshold is an equality
+//   the closed-state invariant (failures < threshold) makes
+//   exact, never a jump past it.
+//
+// Contract style follows the Rattle guide: specs/ vocabulary,
+// self.old/self.new, #[total] for no-panic + termination.
+// https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md
+//
+// Status: written and reviewed against the guide. Machine-
+// checking needs the 32 GiB Rattle build; pending hardware.
+// The same contracts run today in
+// ../../demos/circuit_breaker.py under contractcheck
+// (runtime checking, not proof). One honest difference:
+// times here are u64, so `advance` carries a no-overflow
+// requires clause, while the Python demo's integers are
+// unbounded and need no such clause; and the call kind here
+// is an enum, so the demo's requires clause also rejects
+// kinds that are neither "regular" nor "trial". The contract
+// shape — threshold opens, open rejects until the cooldown,
+// half-open trial limit, trial success closes, trial failure
+// re-opens with a fresh cooldown, stragglers move nothing,
+// counts never negative, logical time only forward — is the
+// same in both.
+
+#[derive(Drop)]
+pub enum State {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+#[derive(Drop)]
+pub enum CallKind {
+    Regular,
+    Trial,
+}
+
+#[derive(Drop)]
+pub struct CircuitBreaker {
+    state: State,
+    failure_threshold: u64,
+    cooldown: u64,
+    trial_limit: u64,
+    failures: u64,
+    trials_used: u64,
+    regular_in_flight: u64,
+    trial_in_flight: u64,
+    opened_at: Option<u64>,
+    now: u64,
+}
+
+impl CircuitBreaker {
+    // A new breaker is closed, at logical time 0, with no
+    // failures counted, no episode running, and nothing in
+    // flight.
+    #[total]
+    pub fn new(
+        failure_threshold: u64,
+        cooldown: u64,
+        trial_limit: u64,
+    ) -> CircuitBreaker
+        requires {
+            0 < failure_threshold
+            × 0 < cooldown
+            × 0 < trial_limit
+        }
+        ensures {
+            specs.model result ≡
+                (specs.closed, 0, 0, 0, 0, None, 0)
+            × specs.params result ≡
+                (failure_threshold, cooldown, trial_limit)
+            × specs.well_formed result
+        }
+    {
+        CircuitBreaker {
+            state: State::Closed,
+            failure_threshold,
+            cooldown,
+            trial_limit,
+            failures: 0,
+            trials_used: 0,
+            regular_in_flight: 0,
+            trial_in_flight: 0,
+            opened_at: None,
+            now: 0,
+        }
+    }
+
+    // Ask permission to make a call. Closed admits a regular
+    // call. Open rejects — None, and the model is unchanged,
+    // which is what "rejects fast" means here — until the
+    // cooldown has elapsed and no previous-episode trial is
+    // outstanding; that acquire moves the circuit to
+    // half-open and is the episode's first trial. Half-open
+    // admits trials up to the trial limit, then rejects the
+    // same way: None, nothing changed.
+    #[total]
+    pub fn try_acquire(&mut self) -> Option<CallKind>
+        ensures {
+            result ≡ specs.acquire_result self.old
+            × specs.model self.new ≡ specs.acquire_model self.old
+            × specs.params self.new ≡ specs.params self.old
+            × specs.allowed_transition
+                (specs.state self.old) (specs.state self.new)
+            × specs.well_formed self.new
+        }
+    {
+        match self.state {
+            State::Closed => {
+                self.regular_in_flight += 1;
+                Some(CallKind::Regular)
+            }
+            State::Open => {
+                // opened_at is Some in open (well_formed); the
+                // None arm is unreachable and rejects, so the
+                // function stays total without inventing a
+                // cooldown start.
+                match self.opened_at {
+                    None => None,
+                    Some(opened_at) => {
+                        if self.now < opened_at + self.cooldown
+                            || 0 < self.trial_in_flight
+                        {
+                            None
+                        } else {
+                            self.state = State::HalfOpen;
+                            self.trials_used = 1;
+                            self.trial_in_flight += 1;
+                            Some(CallKind::Trial)
+                        }
+                    }
+                }
+            }
+            State::HalfOpen => {
+                if self.trials_used < self.trial_limit {
+                    self.trials_used += 1;
+                    self.trial_in_flight += 1;
+                    Some(CallKind::Trial)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    // Record that an admitted call of this kind succeeded;
+    // returns the state after recording. A regular success in
+    // closed resets the failure count; a trial success in
+    // half-open closes the circuit, resets the count, ends
+    // the episode, and clears opened_at; a straggler success
+    // — regular outside closed, trial outside half-open —
+    // leaves flight and moves nothing.
+    #[total]
+    pub fn record_success(&mut self, kind: CallKind) -> State
+        requires {
+            0 < specs.in_flight_for self.old kind
+        }
+        ensures {
+            specs.model self.new ≡
+                specs.record_model self.old kind true
+            × result ≡ specs.state self.new
+            × specs.params self.new ≡ specs.params self.old
+            × specs.allowed_transition
+                (specs.state self.old) (specs.state self.new)
+            × specs.well_formed self.new
+        }
+    {
+        match kind {
+            CallKind::Regular => {
+                self.regular_in_flight -= 1;
+                match self.state {
+                    State::Closed => {
+                        self.failures = 0;
+                    }
+                    State::Open => {}
+                    State::HalfOpen => {}
+                }
+            }
+            CallKind::Trial => {
+                self.trial_in_flight -= 1;
+                match self.state {
+                    State::HalfOpen => {
+                        self.state = State::Closed;
+                        self.failures = 0;
+                        self.trials_used = 0;
+                        self.opened_at = None;
+                    }
+                    State::Closed => {}
+                    State::Open => {}
+                }
+            }
+        }
+        self.state
+    }
+
+    // Record that an admitted call of this kind failed;
+    // returns the state after recording. A regular failure in
+    // closed adds one to the consecutive count, and the
+    // threshold-th opens the circuit at the current time; a
+    // trial failure in half-open re-opens it with a fresh
+    // cooldown counted from this failure; a straggler failure
+    // leaves flight, moves nothing, and restarts nothing.
+    #[total]
+    pub fn record_failure(&mut self, kind: CallKind) -> State
+        requires {
+            0 < specs.in_flight_for self.old kind
+        }
+        ensures {
+            specs.model self.new ≡
+                specs.record_model self.old kind false
+            × result ≡ specs.state self.new
+            × specs.params self.new ≡ specs.params self.old
+            × specs.allowed_transition
+                (specs.state self.old) (specs.state self.new)
+            × specs.well_formed self.new
+        }
+    {
+        match kind {
+            CallKind::Regular => {
+                self.regular_in_flight -= 1;
+                match self.state {
+                    State::Closed => {
+                        self.failures += 1;
+                        if self.failures == self.failure_threshold {
+                            self.state = State::Open;
+                            self.opened_at = Some(self.now);
+                        }
+                    }
+                    State::Open => {}
+                    State::HalfOpen => {}
+                }
+            }
+            CallKind::Trial => {
+                self.trial_in_flight -= 1;
+                match self.state {
+                    State::HalfOpen => {
+                        self.state = State::Open;
+                        self.trials_used = 0;
+                        self.opened_at = Some(self.now);
+                    }
+                    State::Closed => {}
+                    State::Open => {}
+                }
+            }
+        }
+        self.state
+    }
+
+    // Move the logical clock forward by delta ticks and
+    // return the new time. Nothing else moves with it: an
+    // open circuit whose cooldown the jump passes stays open
+    // until the next acquire, which is the acquire that
+    // becomes the first trial.
+    #[total]
+    pub fn advance(&mut self, delta: u64) -> u64
+        requires {
+            specs.now self.old + delta ≤ 18446744073709551615
+        }
+        ensures {
+            result ≡ specs.now self.old + delta
+            × specs.model self.new ≡
+                specs.advance_model self.old delta
+            × specs.params self.new ≡ specs.params self.old
+            × specs.state self.new ≡ specs.state self.old
+            × specs.well_formed self.new
+        }
+    {
+        self.now = self.now + delta;
+        self.now
+    }
+
+    // The current state. Pure: asking never changes the
+    // breaker, not even to half-open it after a cooldown.
+    #[total]
+    pub fn state(&self) -> State
+        ensures {
+            result ≡ specs.state self.now
+        }
+    {
+        self.state
+    }
+
+    // The current logical time.
+    #[total]
+    pub fn now(&self) -> u64
+        ensures {
+            result ≡ specs.now self.now
+        }
+    {
+        self.now
+    }
+}
