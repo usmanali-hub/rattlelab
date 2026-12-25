@@ -1,0 +1,103 @@
+-- Proof obligations for semaphore, in the guide's
+-- `needs`-record shape. Sketch of obligations and discharge
+-- routes; not yet machine-checked (see ../README.md,
+-- Status). Every obligation is listed so the pending machine
+-- check has a checklist; none is claimed discharged until
+-- AnTT accepts it.
+
+from RattleGenerated.Prelude use ThisTarget
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.semaphore.crate.needs as needs
+
+-- `new`: the model is the constructor tuple by definition,
+-- capacity is the argument, and well_formed is the requires
+-- clause (capacity positive) plus available == capacity and
+-- the accounting identity at zero counters.
+pub new {𝓁} : needs.new-needs {𝓁}
+
+new = record { returns = λ known. grind_qf }
+
+-- `try_acquire` / `try_acquire_n`: a case split on whether
+-- n permits are available, arm for arm with
+-- specs.acquire_result and specs.acquire_model (the single
+-- acquire is the n = 1 case of the same split).
+-- - Enough available: the assignments are acquire_model's
+--   success arm; the subtraction is exact by the branch
+--   condition, held grows by n because available shrank by
+--   n (held is derived), and the accounting identity is
+--   preserved because acquired_total and held both grow by
+--   n. The requires clause is the no-overflow obligation on
+--   acquired_total + n.
+-- - Not enough: the body returns false and assigns nothing,
+--   so the model equation is the identity arm. This is the
+--   non-blocking, atomic-failure clause — including n above
+--   capacity, which lands here because well_formed keeps
+--   available within capacity.
+-- Arithmetic is one comparison and bounded additions; no
+-- list induction anywhere in this project, which is what
+-- makes it a counting exercise rather than a data-structure
+-- one.
+pub try_acquire {𝓁} : needs.try_acquire-needs {𝓁}
+
+try_acquire = record { returns = λ known. elim known.if-available.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+
+pub try_acquire_n {𝓁} : needs.try_acquire_n-needs {𝓁}
+
+try_acquire_n = record { returns = λ known. elim known.if-available.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+
+-- `release` / `release_n`: a case split on whether n
+-- permits are held, arm for arm with specs.release_result
+-- and specs.release_model.
+-- - Enough held: the assignments are release_model's
+--   success arm; available + n lands at most on capacity
+--   because n ≤ held = capacity - available, which is the
+--   permits-never-above-capacity clause discharged by the
+--   branch condition and well_formed. The accounting
+--   identity is preserved because released_total grows by n
+--   while held shrinks by n. The requires clause is the
+--   no-overflow obligation on released_total + n.
+-- - Over-release: the body returns false and assigns
+--   nothing, so the model equation is the identity arm.
+--   This is the rejected-whole clause: no clamping arm
+--   exists in release_model for the body to match, so a
+--   clamping implementation could not discharge this
+--   obligation.
+pub release {𝓁} : needs.release-needs {𝓁}
+
+release = record { returns = λ known. elim known.if-held.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+
+pub release_n {𝓁} : needs.release_n-needs {𝓁}
+
+release_n = record { returns = λ known. elim known.if-held.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+
+-- `reset`: the assignments are reset_model by definition —
+-- available becomes capacity, so held (derived) becomes 0,
+-- and forgotten_total grows by exactly the old held count,
+-- which is also the result. The accounting identity is
+-- preserved because held's permits move into forgotten_total
+-- rather than vanishing. The requires clause is the
+-- no-overflow obligation on forgotten_total + held. That a
+-- pre-reset holder's later release is an over-release is
+-- not this function's obligation: it follows from
+-- release_model read at held == 0 after the reset.
+pub reset {𝓁} : needs.reset-needs {𝓁}
+
+reset = record { returns = λ known. grind_qf }
+
+-- `available` / `held` / `capacity`: the result is the
+-- field (or capacity - available for held), which is
+-- specs.available / specs.held / specs.capacity by
+-- definition. No mutation, so no frame obligation.
+pub available {𝓁} : needs.available-needs {𝓁}
+
+available = record { returns = λ known. grind_qf }
+
+pub held {𝓁} : needs.held-needs {𝓁}
+
+held = record { returns = λ known. grind_qf }
+
+pub capacity {𝓁} : needs.capacity-needs {𝓁}
+
+capacity = record { returns = λ known. grind_qf }

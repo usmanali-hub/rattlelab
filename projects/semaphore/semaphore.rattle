@@ -1,0 +1,278 @@
+// semaphore: a counting semaphore, where releasing a permit
+// nobody holds — inflating availability above capacity so
+// more holders get in than the capacity allows — is a
+// contract violation, not a concurrency bug to find under
+// load.
+//
+// The contract, in plain English:
+// - Fixed capacity, starting full: a new semaphore has
+//   available == capacity and held == 0. Capacity is at
+//   least 1 and never changes.
+// - Permits are bounded and conserved: at all times
+//   0 ≤ available ≤ capacity, 0 ≤ held ≤ capacity, and
+//   available + held == capacity. No operation creates or
+//   destroys a permit.
+// - try_acquire is non-blocking: it succeeds exactly when a
+//   permit is available, taking one; at zero permits it
+//   fails and changes nothing. It never waits and never
+//   goes negative. try_acquire_n(n) is atomic: it succeeds
+//   exactly when at least n permits are available and takes
+//   all n, or fails and takes none. Asking for more than
+//   the capacity can never succeed, even when full.
+// - Release is pairing accounting: release succeeds exactly
+//   when a permit is held, returning one; release_n(n)
+//   succeeds exactly when at least n permits are held,
+//   returning all n. An over-release — offering back more
+//   permits than are held — is rejected whole and changes
+//   nothing: never clamped to capacity, never partly
+//   applied. That rejection is what keeps permits from
+//   being inflated above capacity.
+// - The pairing accounts balance: acquired_total ==
+//   released_total + held + forgotten_total at all times.
+//   Every permit ever acquired has been released, is still
+//   held, or was forgotten by a reset.
+// - reset restores full availability and forgets every held
+//   permit, returning how many it forgot. The acquired and
+//   released counters do not move; forgotten_total absorbs
+//   the held permits. A pre-reset holder releasing
+//   afterwards is an over-release and is rejected, unless
+//   permits have been acquired since the reset.
+//
+// Representation: the fixed capacity, the available count,
+// and the three lifetime counters — held is derived
+// (capacity - available, in specs/), never stored, so it
+// cannot disagree with available. Contracts talk about the
+// semaphore through specs.model — the (available, held,
+// acquired_total, released_total, forgotten_total) tuple —
+// and specs.acquire_model / specs.release_model /
+// specs.reset_model, never about field layout. The ghost
+// invariant (stated in specs/ as `well_formed`) is: capacity
+// positive, available within capacity, and the accounting
+// identity. It discharges every arithmetic obligation below,
+// which is what makes #[total] honest:
+// - no underflow on the available decrements (the branch
+//   condition available ≥ n is checked before subtracting);
+// - no overflow past capacity on the release increments
+//   (held ≥ n means available + n ≤ capacity, by the
+//   invariant);
+// - no overflow on the lifetime counters (the requires
+//   clauses: each operation that grows a counter requires
+//   headroom for the growth — the contract states the bound
+//   instead of assuming it away).
+//
+// Contract style follows the Rattle guide: specs/ vocabulary,
+// self.old/self.new, #[total] for no-panic + termination.
+// https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md
+//
+// Status: written and reviewed against the guide. Machine-
+// checking needs the 32 GiB Rattle build; pending hardware.
+// The same contracts run today in ../../demos/semaphore.py
+// under contractcheck (runtime checking, not proof). One
+// honest difference: counters here are u64, so operations
+// carry requires clauses that the lifetime counters do not
+// overflow, while the Python demo's integers are unbounded
+// and need no such clauses. The contract shape — bounded
+// and conserved permits, non-blocking atomic acquire,
+// over-release rejected whole, accounts balancing, reset
+// forgetting held permits — is the same in both.
+
+#[derive(Drop)]
+pub struct Semaphore {
+    capacity: u64,
+    available: u64,
+    acquired_total: u64,
+    released_total: u64,
+    forgotten_total: u64,
+}
+
+impl Semaphore {
+    // A new semaphore is full: every permit available, none
+    // held, and the lifetime counters at zero.
+    #[total]
+    pub fn new(capacity: u64) -> Semaphore
+        requires {
+            0 < capacity
+        }
+        ensures {
+            specs.model result ≡ (capacity, 0, 0, 0, 0)
+            × specs.capacity result ≡ capacity
+            × specs.well_formed result
+        }
+    {
+        Semaphore {
+            capacity,
+            available: capacity,
+            acquired_total: 0,
+            released_total: 0,
+            forgotten_total: 0,
+        }
+    }
+
+    // Take one permit if one is available. Non-blocking: at
+    // zero permits this returns false and the model is
+    // unchanged, which is what "fails and changes nothing"
+    // means here. It never waits and never goes negative.
+    #[total]
+    pub fn try_acquire(&mut self) -> bool
+        requires {
+            specs.acquired_total self.old + 1
+                ≤ 18446744073709551615
+        }
+        ensures {
+            result ≡ specs.acquire_result self.old 1
+            × specs.model self.new ≡
+                specs.acquire_model self.old 1
+            × specs.capacity self.new ≡ specs.capacity self.old
+            × specs.well_formed self.new
+        }
+    {
+        if 1 ≤ self.available {
+            self.available -= 1;
+            self.acquired_total += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    // Take n permits atomically: all n when at least n are
+    // available, none otherwise. Asking for more than the
+    // capacity can never succeed, because available never
+    // exceeds capacity (well_formed).
+    #[total]
+    pub fn try_acquire_n(&mut self, n: u64) -> bool
+        requires {
+            0 < n
+            × specs.acquired_total self.old + n
+                ≤ 18446744073709551615
+        }
+        ensures {
+            result ≡ specs.acquire_result self.old n
+            × specs.model self.new ≡
+                specs.acquire_model self.old n
+            × specs.capacity self.new ≡ specs.capacity self.old
+            × specs.well_formed self.new
+        }
+    {
+        if n ≤ self.available {
+            self.available -= n;
+            self.acquired_total += n;
+            true
+        } else {
+            false
+        }
+    }
+
+    // Return one held permit. If no permit is held this is
+    // an over-release: false, and the model is unchanged —
+    // never clamped, never inflating permits above capacity.
+    #[total]
+    pub fn release(&mut self) -> bool
+        requires {
+            specs.released_total self.old + 1
+                ≤ 18446744073709551615
+        }
+        ensures {
+            result ≡ specs.release_result self.old 1
+            × specs.model self.new ≡
+                specs.release_model self.old 1
+            × specs.capacity self.new ≡ specs.capacity self.old
+            × specs.well_formed self.new
+        }
+    {
+        if 1 ≤ self.capacity - self.available {
+            self.available += 1;
+            self.released_total += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    // Return n held permits atomically: all n when at least
+    // n are held, none otherwise. An over-release is
+    // rejected whole — the identity arm of release_model is
+    // what "rejected, not clamped" means here.
+    #[total]
+    pub fn release_n(&mut self, n: u64) -> bool
+        requires {
+            0 < n
+            × specs.released_total self.old + n
+                ≤ 18446744073709551615
+        }
+        ensures {
+            result ≡ specs.release_result self.old n
+            × specs.model self.new ≡
+                specs.release_model self.old n
+            × specs.capacity self.new ≡ specs.capacity self.old
+            × specs.well_formed self.new
+        }
+    {
+        if n ≤ self.capacity - self.available {
+            self.available += n;
+            self.released_total += n;
+            true
+        } else {
+            false
+        }
+    }
+
+    // Restore full availability, forgetting every held
+    // permit; returns how many held permits were forgotten.
+    // The acquired and released counters do not move;
+    // forgotten_total absorbs the held permits so the
+    // accounting identity still balances. Holders from
+    // before the reset hold nothing this semaphore
+    // recognises: their later releases are over-releases
+    // unless permits are acquired again first.
+    #[total]
+    pub fn reset(&mut self) -> u64
+        requires {
+            specs.forgotten_total self.old + specs.held self.old
+                ≤ 18446744073709551615
+        }
+        ensures {
+            result ≡ specs.held self.old
+            × specs.model self.new ≡ specs.reset_model self.old
+            × specs.capacity self.new ≡ specs.capacity self.old
+            × specs.well_formed self.new
+        }
+    {
+        let forgotten = self.capacity - self.available;
+        self.available = self.capacity;
+        self.forgotten_total += forgotten;
+        forgotten
+    }
+
+    // Permits available to take. Pure: asking changes
+    // nothing.
+    #[total]
+    pub fn available(&self) -> u64
+        ensures {
+            result ≡ specs.available self.now
+        }
+    {
+        self.available
+    }
+
+    // Permits currently held: capacity - available, derived
+    // rather than stored.
+    #[total]
+    pub fn held(&self) -> u64
+        ensures {
+            result ≡ specs.held self.now
+        }
+    {
+        self.capacity - self.available
+    }
+
+    // The fixed capacity.
+    #[total]
+    pub fn capacity(&self) -> u64
+        ensures {
+            result ≡ specs.capacity self.now
+        }
+    {
+        self.capacity
+    }
+}

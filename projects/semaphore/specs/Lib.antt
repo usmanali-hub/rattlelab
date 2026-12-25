@@ -1,0 +1,134 @@
+-- Contract vocabulary for semaphore, following the guide's
+-- specs/Lib.antt pattern. Contracts see mathematical values:
+-- the semaphore is its model tuple (available, held,
+-- acquired_total, released_total, forgotten_total) and its
+-- fixed capacity — never field layout. Held is derived,
+-- capacity - available, so available + held == capacity is
+-- true by construction and the interesting content is the
+-- bounds and the accounting identity. Reviewing
+-- `acquire_model` and `release_model` is reviewing the
+-- contract: if acquire_model took permits when fewer than n
+-- were available, every ensures clause would prove a
+-- semaphore that admits holders it has no permits for; if
+-- release_model clamped an over-release instead of
+-- rejecting it whole, every clause would prove a semaphore
+-- whose permits inflate above capacity whenever a holder
+-- releases twice. The pairing discipline lives in these
+-- definitions.
+
+from Prim.Native.Nat use ℕ
+
+-- The fixed capacity. Set at construction, never changed;
+-- every ensures clause states that.
+abbrev pub capacity : Semaphore → ℕ
+
+capacity s = s.capacity
+
+abbrev pub available : Semaphore → ℕ
+
+available s = s.available
+
+-- Permits currently held, derived rather than stored:
+-- capacity - available. The subtraction is exact because
+-- well_formed keeps available within capacity.
+abbrev pub held : Semaphore → ℕ
+
+held s = s.capacity - s.available
+
+abbrev pub acquired_total : Semaphore → ℕ
+
+acquired_total s = s.acquired_total
+
+abbrev pub released_total : Semaphore → ℕ
+
+released_total s = s.released_total
+
+abbrev pub forgotten_total : Semaphore → ℕ
+
+forgotten_total s = s.forgotten_total
+
+-- The model: everything about the semaphore that can
+-- change. The lifetime counters are part of the model, not
+-- decoration: they are what makes acquire/release pairing
+-- a clause instead of a comment.
+abbrev pub model : Semaphore → (ℕ × ℕ × ℕ × ℕ × ℕ)
+
+model s =
+    ( s.available, held s, s.acquired_total
+    , s.released_total, s.forgotten_total )
+
+-- Whether acquiring n permits succeeds: exactly when at
+-- least n are available. Non-blocking means the false case
+-- is an answer, not a wait; and since available never
+-- exceeds capacity, n above capacity is always false.
+abbrev pub acquire_result : Semaphore → ℕ → Bool
+
+acquire_result s n = n ≤ s.available
+
+-- What acquiring n permits does to the model: on success
+-- exactly n permits move from available to held and the
+-- acquired counter says so; on failure the model is the
+-- identity — no partial take. That identity arm is what
+-- "atomic" and "fails and changes nothing" mean.
+abbrev pub acquire_model : Semaphore → ℕ → (ℕ × ℕ × ℕ × ℕ × ℕ)
+
+acquire_model s n =
+    if n ≤ s.available
+    then
+        ( s.available - n, held s + n
+        , s.acquired_total + n, s.released_total
+        , s.forgotten_total )
+    else model s
+
+-- Whether releasing n permits succeeds: exactly when at
+-- least n are held. Release is pairing accounting — a
+-- permit can only come back if it went out and has not
+-- already come back or been forgotten by a reset.
+abbrev pub release_result : Semaphore → ℕ → Bool
+
+release_result s n = n ≤ held s
+
+-- What releasing n permits does to the model: on success
+-- exactly n permits move back from held to available; on
+-- over-release — more offered than held — the model is the
+-- identity. Rejected whole, never clamped to capacity and
+-- never partly applied: clamping here would let a double
+-- release manufacture permits, and the identity arm is the
+-- clause that forbids it.
+abbrev pub release_model : Semaphore → ℕ → (ℕ × ℕ × ℕ × ℕ × ℕ)
+
+release_model s n =
+    if n ≤ held s
+    then
+        ( s.available + n, held s - n, s.acquired_total
+        , s.released_total + n, s.forgotten_total )
+    else model s
+
+-- What reset does to the model: full availability, nothing
+-- held, and the held permits moved into forgotten_total so
+-- the accounting identity still balances. Acquired and
+-- released do not move — reset forgets holders, it does not
+-- rewrite history.
+abbrev pub reset_model : Semaphore → (ℕ × ℕ × ℕ × ℕ × ℕ)
+
+reset_model s =
+    ( s.capacity, 0, s.acquired_total, s.released_total
+    , s.forgotten_total + held s )
+
+-- The ghost invariant every Semaphore carries: capacity
+-- positive; available within capacity (which with held
+-- derived gives 0 ≤ held ≤ capacity and available + held
+-- == capacity); and the pairing accounts balance —
+-- acquired == released + held + forgotten. `new`
+-- establishes it; try_acquire, try_acquire_n, release,
+-- release_n, and reset preserve it. It is what makes the
+-- release increment land at most on capacity rather than
+-- past it, and what makes an over-release detectable as a
+-- count comparison instead of a guess.
+abbrev pub well_formed : Semaphore → Prop
+
+well_formed s =
+    0 < s.capacity
+    × s.available ≤ s.capacity
+    × s.acquired_total
+        ≡ s.released_total + held s + s.forgotten_total
