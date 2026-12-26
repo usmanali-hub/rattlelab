@@ -1,0 +1,296 @@
+// debouncer: a trailing-edge debouncer, where emitting on
+// the first signal's schedule because the timer was not
+// restarted — or emitting before the quiet period has
+// elapsed at all — is a contract violation, not a timing
+// bug to find under load.
+//
+// The contract, in plain English:
+// - Fixed quiet period, starting idle: a new debouncer has
+//   nothing pending and its logical clock at 0. The quiet
+//   period is at least 1 tick and never changes; the clock
+//   only moves forward.
+// - signal(value) makes value the pending value with
+//   deadline now + quiet, returning the deadline. A value
+//   already pending is superseded: dropped, counted, and
+//   never emitted. The quiet period restarts from the
+//   latest signal, so signals arriving inside the quiet
+//   period postpone emission indefinitely — only the last
+//   value can emit, and only after a full quiet period of
+//   silence.
+// - advance(delta) moves the clock forward and emits the
+//   pending value exactly when the clock reaches or passes
+//   its deadline: one tick before the deadline nothing
+//   emits, at the deadline tick the latest signalled value
+//   emits, and it emits exactly once however far the clock
+//   jumps. With nothing pending, advance emits nothing.
+// - flush() emits the pending value immediately, quiet
+//   period or not; cancel() drops it without emitting.
+//   Both return the pending value, or None and change
+//   nothing when nothing is pending. Neither moves the
+//   clock.
+// - A pending value's deadline always lies in
+//   (now, now + quiet]: still ahead of the clock, because
+//   advance emits at the deadline rather than leaving a
+//   due value pending, and no more than one quiet period
+//   out, because it was set by a signal at or before now.
+// - The accounts balance: signals_total == emitted_total +
+//   superseded_total + cancelled_total + (1 if a value is
+//   pending else 0) at all times. Every signalled value
+//   is accounted for exactly once.
+//
+// Representation: the fixed quiet period, the logical
+// clock, the pending value and its deadline (both Option,
+// set together or None together — values are u64, so None
+// can never be mistaken for a signalled value), and the
+// four lifetime counters. Contracts talk about the
+// debouncer through specs.model — the (now, pending_value,
+// deadline, signals_total, emitted_total, superseded_total,
+// cancelled_total) tuple — and specs.signal_model /
+// specs.advance_model / specs.flush_model /
+// specs.cancel_model, never about field layout. The ghost
+// invariant (stated in specs/ as `well_formed`) is: quiet
+// positive, pending and deadline set together with the
+// deadline in (now, now + quiet], and the accounting
+// identity. It discharges every arithmetic obligation
+// below, which is what makes #[total] honest:
+// - no overflow on the deadline (the requires clause:
+//   now + quiet must fit in u64 — the contract states the
+//   bound instead of assuming it away);
+// - no overflow on the clock (advance requires now + delta
+//   to fit) and no backwards clock (delta is unsigned);
+// - no overflow on the lifetime counters (each operation
+//   that grows a counter requires headroom for the growth).
+//
+// Contract style follows the Rattle guide: specs/ vocabulary,
+// self.old/self.new, #[total] for no-panic + termination.
+// https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md
+//
+// Status: written and reviewed against the guide. Machine-
+// checking needs the 32 GiB Rattle build; pending hardware.
+// The same contracts run today in ../../demos/debouncer.py
+// under contractcheck (runtime checking, not proof). One
+// honest difference: the clock, deadline, and counters here
+// are u64, so operations carry requires clauses that they
+// do not overflow, while the Python demo's integers are
+// unbounded and need no such clauses. The contract shape —
+// supersede and restart on signal, emit exactly at the
+// deadline and exactly once, flush and cancel accounting,
+// accounts balancing — is the same in both.
+
+#[derive(Drop)]
+pub struct Debouncer {
+    quiet: u64,
+    now: u64,
+    pending_value: Option<u64>,
+    deadline: Option<u64>,
+    signals_total: u64,
+    emitted_total: u64,
+    superseded_total: u64,
+    cancelled_total: u64,
+}
+
+impl Debouncer {
+    // A new debouncer is idle: clock at zero, nothing
+    // pending, and the lifetime counters at zero.
+    #[total]
+    pub fn new(quiet: u64) -> Debouncer
+        requires {
+            0 < quiet
+        }
+        ensures {
+            specs.model result ≡ (0, None, None, 0, 0, 0, 0)
+            × specs.quiet result ≡ quiet
+            × specs.well_formed result
+        }
+    {
+        Debouncer {
+            quiet,
+            now: 0,
+            pending_value: None,
+            deadline: None,
+            signals_total: 0,
+            emitted_total: 0,
+            superseded_total: 0,
+            cancelled_total: 0,
+        }
+    }
+
+    // Make value the pending value, restarting the quiet
+    // period from now; returns the deadline, now + quiet.
+    // A value already pending is superseded: dropped,
+    // counted, and never emitted. Keeping the old deadline
+    // here would emit on the first signal's schedule; the
+    // ensures clause against specs.signal_model is what
+    // forbids it.
+    #[total]
+    pub fn signal(&mut self, value: u64) -> u64
+        requires {
+            specs.now self.old + specs.quiet self.old
+                ≤ 18446744073709551615
+            × specs.signals_total self.old + 1
+                ≤ 18446744073709551615
+            × specs.superseded_total self.old + 1
+                ≤ 18446744073709551615
+        }
+        ensures {
+            result ≡ specs.now self.old + specs.quiet self.old
+            × specs.model self.new ≡
+                specs.signal_model self.old value
+            × specs.quiet self.new ≡ specs.quiet self.old
+            × specs.well_formed self.new
+        }
+    {
+        match self.pending_value {
+            Some(_) => {
+                self.superseded_total += 1;
+            }
+            None => {}
+        }
+        self.pending_value = Some(value);
+        self.deadline = Some(self.now + self.quiet);
+        self.signals_total += 1;
+        self.now + self.quiet
+    }
+
+    // Move the clock forward by delta ticks. If a value is
+    // pending and its deadline has been reached, emit and
+    // return it — at the deadline tick, not before, and
+    // exactly once however far the clock jumps. Otherwise
+    // return None and leave the pending value and deadline
+    // untouched.
+    #[total]
+    pub fn advance(&mut self, delta: u64) -> Option<u64>
+        requires {
+            specs.now self.old + delta
+                ≤ 18446744073709551615
+            × specs.emitted_total self.old + 1
+                ≤ 18446744073709551615
+        }
+        ensures {
+            result ≡ specs.advance_result self.old delta
+            × specs.model self.new ≡
+                specs.advance_model self.old delta
+            × specs.quiet self.new ≡ specs.quiet self.old
+            × specs.well_formed self.new
+        }
+    {
+        self.now += delta;
+        match self.pending_value {
+            Some(value) => {
+                match self.deadline {
+                    Some(deadline) => {
+                        if deadline ≤ self.now {
+                            self.pending_value = None;
+                            self.deadline = None;
+                            self.emitted_total += 1;
+                            Some(value)
+                        } else {
+                            None
+                        }
+                    }
+                    // Unreachable: well_formed sets pending
+                    // and deadline together. Rejecting is
+                    // the safe arm.
+                    None => None,
+                }
+            }
+            None => None,
+        }
+    }
+
+    // Emit the pending value now, without waiting for the
+    // quiet period; returns it, or None if nothing is
+    // pending, changing nothing. The clock does not move.
+    #[total]
+    pub fn flush(&mut self) -> Option<u64>
+        requires {
+            specs.emitted_total self.old + 1
+                ≤ 18446744073709551615
+        }
+        ensures {
+            result ≡ specs.pending_value self.old
+            × specs.model self.new ≡ specs.flush_model self.old
+            × specs.quiet self.new ≡ specs.quiet self.old
+            × specs.well_formed self.new
+        }
+    {
+        match self.pending_value {
+            Some(value) => {
+                self.pending_value = None;
+                self.deadline = None;
+                self.emitted_total += 1;
+                Some(value)
+            }
+            None => None,
+        }
+    }
+
+    // Drop the pending value without emitting it; returns
+    // the dropped value, or None if nothing is pending,
+    // changing nothing. The clock does not move.
+    #[total]
+    pub fn cancel(&mut self) -> Option<u64>
+        requires {
+            specs.cancelled_total self.old + 1
+                ≤ 18446744073709551615
+        }
+        ensures {
+            result ≡ specs.pending_value self.old
+            × specs.model self.new ≡ specs.cancel_model self.old
+            × specs.quiet self.new ≡ specs.quiet self.old
+            × specs.well_formed self.new
+        }
+    {
+        match self.pending_value {
+            Some(value) => {
+                self.pending_value = None;
+                self.deadline = None;
+                self.cancelled_total += 1;
+                Some(value)
+            }
+            None => None,
+        }
+    }
+
+    // The pending value, or None. Pure: asking changes
+    // nothing and never emits early.
+    #[total]
+    pub fn pending(&self) -> Option<u64>
+        ensures {
+            result ≡ specs.pending_value self.now
+        }
+    {
+        self.pending_value
+    }
+
+    // The pending value's deadline, or None when idle.
+    #[total]
+    pub fn deadline(&self) -> Option<u64>
+        ensures {
+            result ≡ specs.deadline self.now
+        }
+    {
+        self.deadline
+    }
+
+    // The logical clock. It only ever moves forward, by
+    // advance.
+    #[total]
+    pub fn now(&self) -> u64
+        ensures {
+            result ≡ specs.now self.now
+        }
+    {
+        self.now
+    }
+
+    // The fixed quiet period.
+    #[total]
+    pub fn quiet(&self) -> u64
+        ensures {
+            result ≡ specs.quiet self.now
+        }
+    {
+        self.quiet
+    }
+}

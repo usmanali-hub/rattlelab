@@ -1,0 +1,116 @@
+-- Proof obligations for debouncer, in the guide's
+-- `needs`-record shape. Sketch of obligations and discharge
+-- routes; not yet machine-checked (see ../README.md,
+-- Status). Every obligation is listed so the pending machine
+-- check has a checklist; none is claimed discharged until
+-- AnTT accepts it.
+
+from RattleGenerated.Prelude use ThisTarget
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.debouncer.crate.needs as needs
+
+-- `new`: the model is the constructor tuple by definition,
+-- the quiet period is the argument, and well_formed is the
+-- requires clause (quiet positive) plus nothing pending
+-- and the accounting identity at zero counters.
+pub new {𝓁} : needs.new-needs {𝓁}
+
+new = record { returns = λ known. grind_qf }
+
+-- `signal`: a case split on whether a value was already
+-- pending, arm for arm with specs.signal_model.
+-- - Something pending: superseded_total grows by one
+--   (pending_count of the old state), the pending value is
+--   replaced, and the deadline is now + quiet — restarted
+--   from this signal, not kept from the superseded one.
+--   The accounting identity is preserved because
+--   signals_total and superseded_total both grow by one
+--   while pending_count stays one.
+-- - Nothing pending: no supersede is counted, the value
+--   becomes pending with deadline now + quiet, and the
+--   identity is preserved because signals_total and
+--   pending_count both grow by one.
+-- The new deadline is in (now, now + quiet] because quiet
+-- is positive (well_formed). The requires clauses are the
+-- no-overflow obligations on now + quiet and on the two
+-- counters that can grow.
+pub signal {𝓁} : needs.signal-needs {𝓁}
+
+signal = record { returns = λ known. elim known.match-pending.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+
+-- `advance`: a case split on whether a value is pending
+-- and its deadline has been reached, arm for arm with
+-- specs.advance_result and specs.advance_model.
+-- - Due (deadline ≤ now + delta): the assignments are
+--   advance_model's emitting arm — the value returns,
+--   pending and deadline clear together, emitted_total
+--   grows by one. The identity is preserved because
+--   emitted_total grows by one while pending_count falls
+--   by one. Emission happens at the deadline tick because
+--   the comparison is ≤, and exactly once because the
+--   pending value is cleared, however large delta is.
+-- - Not due, or nothing pending: the body returns None
+--   and assigns only the clock, so the pending value and
+--   deadline carry over untouched. The deadline stays
+--   ahead of the new clock because deadline > now + delta
+--   in this arm, and stays within one quiet period
+--   because the clock only moved towards it. This arm is
+--   the "one tick before the deadline nothing emits"
+--   clause.
+-- The requires clauses are the no-overflow obligations on
+-- now + delta and emitted_total + 1; the clock never moves
+-- backwards because delta is unsigned. The deadline-None
+-- arm under a pending value is unreachable by well_formed
+-- (pending and deadline are set together) and rejects.
+pub advance {𝓁} : needs.advance-needs {𝓁}
+
+advance = record { returns = λ known. elim known.match-pending.branch [ inl way ↦ elim way.match-deadline.branch [ inl way ↦ elim way.if-due.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] | inr way ↦ grind_qf ] | inr way ↦ grind_qf ] }
+
+-- `flush`: a case split on whether a value is pending, arm
+-- for arm with specs.flush_model.
+-- - Pending: the value returns, pending and deadline
+--   clear, emitted_total grows by one, and the clock does
+--   not move; the identity is preserved as in advance's
+--   emitting arm.
+-- - Idle: the body returns None and assigns nothing, so
+--   the model equation is flush_model's identity arm.
+-- The requires clause is the no-overflow obligation on
+-- emitted_total + 1.
+pub flush {𝓁} : needs.flush-needs {𝓁}
+
+flush = record { returns = λ known. elim known.match-pending.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+
+-- `cancel`: the mirror of flush against specs.cancel_model:
+-- a pending value returns, clears, and is counted
+-- cancelled rather than emitted, so the identity is
+-- preserved with cancelled_total growing by one while
+-- pending_count falls by one; idle cancel is the identity
+-- arm. The clock does not move in either arm. The
+-- requires clause is the no-overflow obligation on
+-- cancelled_total + 1.
+pub cancel {𝓁} : needs.cancel-needs {𝓁}
+
+cancel = record { returns = λ known. elim known.match-pending.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+
+-- `pending` / `deadline` / `now` / `quiet`: the result is
+-- the field, which is specs.pending_value / specs.deadline
+-- / specs.now / specs.quiet by definition. No mutation, so
+-- no frame obligation — in particular, asking what is
+-- pending cannot emit it early.
+pub pending {𝓁} : needs.pending-needs {𝓁}
+
+pending = record { returns = λ known. grind_qf }
+
+pub deadline {𝓁} : needs.deadline-needs {𝓁}
+
+deadline = record { returns = λ known. grind_qf }
+
+pub now {𝓁} : needs.now-needs {𝓁}
+
+now = record { returns = λ known. grind_qf }
+
+pub quiet {𝓁} : needs.quiet-needs {𝓁}
+
+quiet = record { returns = λ known. grind_qf }

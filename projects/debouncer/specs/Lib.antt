@@ -1,0 +1,184 @@
+-- Contract vocabulary for debouncer, following the guide's
+-- specs/Lib.antt pattern. Contracts see mathematical values:
+-- the debouncer is its model tuple (now, pending_value,
+-- deadline, signals_total, emitted_total, superseded_total,
+-- cancelled_total) and its fixed quiet period — never field
+-- layout. pending_value and deadline are None together or
+-- set together, and values are natural numbers, so None can
+-- never be mistaken for a signalled value. Reviewing
+-- `signal_model` and `advance_model` is reviewing the
+-- contract: if signal_model kept the old deadline when a
+-- value was already pending, every ensures clause would
+-- prove a debouncer that emits on the first signal's
+-- schedule instead of after a full quiet period; if
+-- advance_model emitted before the deadline, every clause
+-- would prove a debouncer with no quiet period at all. The
+-- trailing-edge discipline lives in these definitions.
+
+from Prim.Native.Nat use ℕ
+
+-- The fixed quiet period: ticks of silence required before
+-- the pending value emits. Set at construction, never
+-- changed; every ensures clause states that.
+abbrev pub quiet : Debouncer → ℕ
+
+quiet d = d.quiet
+
+abbrev pub now : Debouncer → ℕ
+
+now d = d.now
+
+abbrev pub pending_value : Debouncer → Option ℕ
+
+pending_value d = d.pending_value
+
+abbrev pub deadline : Debouncer → Option ℕ
+
+deadline d = d.deadline
+
+abbrev pub signals_total : Debouncer → ℕ
+
+signals_total d = d.signals_total
+
+abbrev pub emitted_total : Debouncer → ℕ
+
+emitted_total d = d.emitted_total
+
+abbrev pub superseded_total : Debouncer → ℕ
+
+superseded_total d = d.superseded_total
+
+abbrev pub cancelled_total : Debouncer → ℕ
+
+cancelled_total d = d.cancelled_total
+
+-- How many values are pending: one or none. This is the
+-- last term of the accounting identity — every signalled
+-- value has been emitted, superseded, cancelled, or is
+-- this one.
+abbrev pub pending_count : Debouncer → ℕ
+
+pending_count d =
+    match d.pending_value with
+    | Some _ → 1
+    | None → 0
+
+-- The model: everything about the debouncer that can
+-- change. The lifetime counters are part of the model, not
+-- decoration: they are what makes "every signalled value
+-- is accounted for exactly once" a clause instead of a
+-- comment.
+abbrev pub model :
+    Debouncer → (ℕ × Option ℕ × Option ℕ × ℕ × ℕ × ℕ × ℕ)
+
+model d =
+    ( d.now, d.pending_value, d.deadline, d.signals_total
+    , d.emitted_total, d.superseded_total, d.cancelled_total )
+
+-- What signalling a value does to the model: the new value
+-- becomes pending with deadline now + quiet, whatever was
+-- pending before — the quiet period restarts from the
+-- latest signal, which is the whole point of a trailing-
+-- edge debouncer. A replaced value moves into
+-- superseded_total and will never emit. The clock does not
+-- move.
+abbrev pub signal_model :
+    Debouncer → ℕ → (ℕ × Option ℕ × Option ℕ × ℕ × ℕ × ℕ × ℕ)
+
+signal_model d value =
+    ( d.now, Some value, Some (d.now + d.quiet)
+    , d.signals_total + 1, d.emitted_total
+    , d.superseded_total + pending_count d
+    , d.cancelled_total )
+
+-- What advancing the clock by delta returns: the pending
+-- value exactly when its deadline has been reached
+-- (deadline ≤ now + delta — at the deadline tick it emits,
+-- one tick before it does not), and None otherwise,
+-- including when nothing is pending.
+abbrev pub advance_result : Debouncer → ℕ → Option ℕ
+
+advance_result d delta =
+    match d.pending_value with
+    | Some value →
+        match d.deadline with
+        | Some dl →
+            if dl ≤ d.now + delta then Some value else None
+        | None → None
+    | None → None
+
+-- What advancing the clock does to the model: the clock
+-- moves forward by delta and never backwards; a due value
+-- emits exactly once and nothing is pending afterwards,
+-- however far the clock jumped; a value not yet due keeps
+-- its deadline untouched.
+abbrev pub advance_model :
+    Debouncer → ℕ → (ℕ × Option ℕ × Option ℕ × ℕ × ℕ × ℕ × ℕ)
+
+advance_model d delta =
+    match advance_result d delta with
+    | Some _ →
+        ( d.now + delta, None, None, d.signals_total
+        , d.emitted_total + 1, d.superseded_total
+        , d.cancelled_total )
+    | None →
+        ( d.now + delta, d.pending_value, d.deadline
+        , d.signals_total, d.emitted_total
+        , d.superseded_total, d.cancelled_total )
+
+-- What flushing does to the model: a pending value emits
+-- immediately, quiet period or not, and the clock does not
+-- move; flushing an idle debouncer is the identity. The
+-- result is the old pending_value either way.
+abbrev pub flush_model :
+    Debouncer → (ℕ × Option ℕ × Option ℕ × ℕ × ℕ × ℕ × ℕ)
+
+flush_model d =
+    match d.pending_value with
+    | Some _ →
+        ( d.now, None, None, d.signals_total
+        , d.emitted_total + 1, d.superseded_total
+        , d.cancelled_total )
+    | None → model d
+
+-- What cancelling does to the model: a pending value is
+-- dropped without emitting and counted cancelled, so the
+-- accounts still balance; cancelling an idle debouncer is
+-- the identity. The result is the old pending_value
+-- either way, and the clock does not move.
+abbrev pub cancel_model :
+    Debouncer → (ℕ × Option ℕ × Option ℕ × ℕ × ℕ × ℕ × ℕ)
+
+cancel_model d =
+    match d.pending_value with
+    | Some _ →
+        ( d.now, None, None, d.signals_total
+        , d.emitted_total, d.superseded_total
+        , d.cancelled_total + 1 )
+    | None → model d
+
+-- The ghost invariant every Debouncer carries: the quiet
+-- period is positive; pending_value and deadline are set
+-- together, and a pending value's deadline is still ahead
+-- of the clock (advance emits at the deadline, so a due
+-- value is never left pending) and no more than one quiet
+-- period out (it was set by a signal at or before now);
+-- and the accounts balance — signals == emitted +
+-- superseded + cancelled + pending_count. `new` establishes
+-- it; signal, advance, flush, and cancel preserve it. The
+-- deadline window is what makes "emits after a full quiet
+-- period of silence, and not before" checkable from the
+-- model alone.
+abbrev pub well_formed : Debouncer → Prop
+
+well_formed d =
+    0 < d.quiet
+    × ( match d.pending_value with
+        | Some _ →
+            match d.deadline with
+            | Some dl → d.now < dl × dl ≤ d.now + d.quiet
+            | None → False
+        | None → d.deadline ≡ None )
+    × d.signals_total
+        ≡ d.emitted_total + d.superseded_total
+            + d.cancelled_total + pending_count d
