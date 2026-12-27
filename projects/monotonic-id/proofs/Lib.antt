@@ -1,0 +1,106 @@
+-- Proof obligations for monotonic-id, in the guide's
+-- `needs`-record shape. Sketch of obligations and discharge
+-- routes; not yet machine-checked (see ../README.md,
+-- Status). Every obligation is listed so the pending machine
+-- check has a checklist; none is claimed discharged until
+-- AnTT accepts it.
+
+from RattleGenerated.Prelude use ThisTarget
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.monotonic_id.crate.needs as needs
+
+-- The ordering lemma every other obligation leans on: for a
+-- fixed node below 1024 and counters below 4096,
+-- encode_value is strictly increasing in the lexicographic
+-- order on (timestamp, counter) -- one timestamp step is
+-- 2^22, more than the largest node-and-counter tail
+-- (1023 * 4096 + 4095 = 2^22 - 1), and one counter step is
+-- 1 with nothing below it. Stated here as the lemma the
+-- machine check must establish first; next_id's
+-- strictly-greater-than-the-last-ID clause is this lemma
+-- applied to the case split below, plus well_formed's
+-- encoding equation for the old last ID.
+
+-- `new`: the model is the constructor tuple by definition,
+-- the node id is the argument, and well_formed is the
+-- requires clause (node fits its field) plus nothing
+-- issued and the counter at zero.
+pub new {𝓁} : needs.new-needs {𝓁}
+
+new = record { returns = λ known. grind_qf }
+
+-- `next_id`: a case split on the last logical timestamp and
+-- the reading, arm for arm with specs.next_timestamp and
+-- specs.next_counter.
+-- - Nothing issued: the ID is the reading's tick at
+--   counter 0; there is no previous ID to exceed.
+-- - Reading ahead: the new pair is (now, 0) with
+--   now > last_timestamp, lexicographically greater than
+--   (last_timestamp, counter) whatever the counter was, so
+--   the ordering lemma gives a strictly greater ID and the
+--   counter reset cannot repeat an earlier tick's IDs.
+-- - Reading on or behind, counter has room: the new pair
+--   is (last_timestamp, counter + 1) -- the rollback arm.
+--   The logical timestamp holds, the counter steps, and
+--   the ID grows by exactly 1. A raw-timestamp
+--   implementation has no such arm to match: following the
+--   reading down would break the model equation before it
+--   broke monotonicity.
+-- - Reading on or behind, counter full: the new pair is
+--   (last_timestamp + 1, 0) -- the borrowed tick. It is
+--   lexicographically greater than (last_timestamp, 4095),
+--   so the ordering lemma still gives a strictly greater
+--   ID; a wrapping counter would land on
+--   (last_timestamp, 0), the tick's first ID again, and
+--   could not discharge the model equation.
+-- In every arm the assignments are next_model's, the node
+-- is untouched, the issued count grows by one, and
+-- well_formed is preserved: the new logical timestamp is
+-- at or ahead of the reading by the case split, fits 41
+-- bits by the requires clause on next_timestamp, and the
+-- new last ID is the encoding of the new pair by
+-- construction. The requires clauses are the no-overflow
+-- obligations on the reading, the borrowed tick, and the
+-- issued count; they are what keep the packed ID below
+-- 2^63 with the sign bit zero.
+pub next_id {𝓁} : needs.next_id-needs {𝓁}
+
+next_id = record { returns = λ known. elim known.match-last-timestamp.branch [ inl way ↦ grind_qf | inr way ↦ elim way.if-ahead.branch [ inl way ↦ grind_qf | inr way ↦ elim way.if-counter-room.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] ] ] }
+
+-- `encode`: the result is specs.encode_value by definition,
+-- and below 2^63 because each field fits its width
+-- (timestamp below 2^41, node below 2^10 by well_formed,
+-- counter below 2^12), so the packed sum is below
+-- 2^41 * 2^22 = 2^63. No mutation, so no frame obligation.
+pub encode {𝓁} : needs.encode-needs {𝓁}
+
+encode = record { returns = λ known. grind_qf }
+
+-- `decode`: the result is specs.decode_value by definition.
+-- The round-trip -- decode_value (encode_value node ts c)
+-- = (ts, node, c) for fields that fit, and re-encoding a
+-- decoded ID below 2^63 reproduces it -- is division and
+-- remainder arithmetic on the field widths, the second
+-- lemma the machine check must establish. No mutation.
+pub decode {𝓁} : needs.decode-needs {𝓁}
+
+decode = record { returns = λ known. grind_qf }
+
+-- `last_id` / `issued_total` / `node_id`: the result is the
+-- field, which is specs.last_id / specs.issued_total /
+-- specs.node_id by definition. No mutation, so no frame
+-- obligation -- in particular, asking for the last ID
+-- cannot issue the next one.
+pub last_id {𝓁} : needs.last_id-needs {𝓁}
+
+last_id = record { returns = λ known. grind_qf }
+
+pub issued_total {𝓁} : needs.issued_total-needs {𝓁}
+
+issued_total = record { returns = λ known. grind_qf }
+
+pub node_id {𝓁} : needs.node_id-needs {𝓁}
+
+node_id = record { returns = λ known. grind_qf }

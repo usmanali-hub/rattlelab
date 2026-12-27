@@ -16,8 +16,9 @@ Rattle is a Rust-like language where functions carry `requires`/`ensures` contra
 | [circuit-breaker](projects/circuit-breaker/) | Closed admits regular calls, threshold-th consecutive failure opens; open rejects fast, changing nothing, until the cooldown elapses; half-open admits at most the trial limit, trial success closes, trial failure re-opens with a fresh cooldown; straggler outcomes move nothing; counts never negative; only the specified transitions. 7 contract clauses, runtime-checked. |
 | [semaphore](projects/semaphore/) | Permits never negative, never above capacity, available + held == capacity at all times; non-blocking acquire succeeds iff enough permits are available, multi-permit atomic, above capacity never; release succeeds iff that many permits are held, over-release rejected whole, never clamped; acquired == released + held + forgotten; reset restores full and returns the forgotten count. 7 contract clauses, runtime-checked. |
 | [debouncer](projects/debouncer/) | Signal supersedes any pending value and restarts the quiet period, so continuous signals postpone emission indefinitely; advance emits the latest value exactly at the deadline tick, exactly once, never before; flush emits now, cancel drops, both no-ops when idle; a pending deadline always lies in (now, now + quiet]; signals == emitted + superseded + cancelled + pending. 7 contract clauses, runtime-checked. |
+| [monotonic-id](projects/monotonic-id/) | Every ID greater than every ID before it, so IDs are unique; same tick increments the counter, a forward tick resets it; a rolled-back clock is absorbed by the counter and never yields a smaller ID; counter overflow borrows the next logical tick instead of wrapping; node bits preserved in every encoding; decode round-trips timestamp, node, and counter. 7 contract clauses, runtime-checked. |
 
-bounded-queue, token-bucket, and saturating-counter were the three documented projects rattlelab needed before publishing; that milestone is reached, and ring-log, ttl-cache, circuit-breaker, semaphore, and debouncer are the fourth, fifth, sixth, seventh, and eighth documented projects since. Each project's contract is runtime-checked today.
+bounded-queue, token-bucket, and saturating-counter were the three documented projects rattlelab needed before publishing; that milestone is reached, and ring-log, ttl-cache, circuit-breaker, semaphore, debouncer, and monotonic-id are the fourth, fifth, sixth, seventh, eighth, and ninth documented projects since. Each project's contract is runtime-checked today.
 
 Each project carries its Rattle source with `specs/` and `proofs/` alongside it, and its README states the contract in plain English, what the proof must show, and its honest status.
 
@@ -46,6 +47,7 @@ python -m contractcheck check demos/ttl_cache.py
 python -m contractcheck check demos/circuit_breaker.py
 python -m contractcheck check demos/semaphore.py
 python -m contractcheck check demos/debouncer.py
+python -m contractcheck check demos/monotonic_id.py
 ```
 
 Real output:
@@ -88,6 +90,8 @@ The semaphore demo registers 7 contract clauses and passes 8 of 8 contract examp
 
 The debouncer demo registers 7 contract clauses and passes 8 of 8 contract examples: emission at the deadline tick and not one tick before, a signal inside the quiet period superseding the pending value and restarting the deadline so nothing emits at the old one, continuous signals postponing emission until a full quiet period of silence, and flush and cancel as no-ops when idle. Its test suite runs a seeded property test — 200 trials × 100 random operations (20,000 operations: signals with repeating values, clock advances straddling the deadline, flushes, cancels, and pending queries) at quiet periods 1–5 against an independent dict-based oracle, the deadline window and accounting identity asserted after every operation — and shows two deliberately broken variants, a signal that replaces the value but keeps the original deadline and an advance that emits whenever the clock moves, being caught by the signal and advance clauses.
 
+The monotonic-id demo registers 7 contract clauses and passes 8 of 8 contract examples: same-tick counter increments, a forward tick resetting the counter, a 900-tick clock rollback absorbed by the counter with no smaller or repeated ID, counter overflow borrowing the next logical tick (at 2 counter bits, so the fifth ID in one tick lands on the next), node bits preserved with distinct nodes issuing from disjoint spaces, and decode round-tripping at the field boundaries. Its test suite runs a seeded property test — 100 trials × 120 generations (12,000 IDs) with the injected clock held still, stepped forward, rolled back, and reset towards zero at counter widths of 2–4 bits against an independent dict-based oracle, strict monotonicity and uniqueness asserted on every ID — exercising 810 readings ahead of the logical timestamp, 430 on it, and 10,760 behind it, with 1,351 counter overflows borrowing the next logical tick, and shows two deliberately broken variants, a raw timestamp-plus-counter generator that follows the clock down after a rollback and a counter that wraps modulo its capacity, being caught by the next_id clause.
+
 ## Quickstart
 
 ```bash
@@ -100,6 +104,7 @@ python -m contractcheck check demos/ttl_cache.py          # runtime-check the tt
 python -m contractcheck check demos/circuit_breaker.py    # runtime-check the circuit breaker contract
 python -m contractcheck check demos/semaphore.py          # runtime-check the semaphore contract
 python -m contractcheck check demos/debouncer.py          # runtime-check the debouncer contract
+python -m contractcheck check demos/monotonic_id.py       # runtime-check the monotonic id contract
 ```
 
 Python 3.11+, standard library only; pytest is the sole dev dependency. The Rattle projects need the Rattle toolchain (32 GiB RAM to build from source).

@@ -1,0 +1,231 @@
+// monotonic-id: a snowflake-style ID generator whose IDs
+// strictly increase no matter what the clock does, where
+// following a rolled-back clock down to a smaller ID -- or
+// wrapping the per-tick counter back to a repeat -- is a
+// contract violation, not a duplicate-key incident to find
+// in production.
+//
+// The contract, in plain English:
+// - Fixed node, fixed layout, starting empty: an ID packs
+//   a 41-bit logical timestamp, a 10-bit node/worker id,
+//   and a 12-bit per-tick counter below a zero sign bit
+//   (id = timestamp * 2^22 + node * 2^12 + counter). The
+//   node id is set at construction and never changes; a
+//   new generator has issued nothing.
+// - Every returned ID is greater than every ID returned
+//   before it, so IDs are unique. Greater than the last
+//   ID is the per-call clause; transitivity does the rest.
+// - next_id(now) takes the caller's clock reading (an
+//   integer tick, for example milliseconds since a chosen
+//   epoch -- the injected clock). A reading ahead of the
+//   last logical timestamp starts that tick at counter 0.
+// - A reading on or behind the last logical timestamp --
+//   the same tick, or a clock that stalled or rolled
+//   backwards -- keeps the logical timestamp and
+//   increments the counter. A rollback never yields a
+//   smaller or repeated ID.
+// - Counter overflow within one logical tick borrows the
+//   next logical tick (timestamp + 1, counter 0) instead
+//   of wrapping or repeating. It advances logically rather
+//   than waiting, so the decoded timestamp can run ahead
+//   of the wall clock under sustained overflow or a long
+//   rollback.
+// - The node bits are preserved in every encoding, and
+//   decode(encode(timestamp, counter)) round-trips
+//   (timestamp, node, counter). encode and decode are
+//   pure; asking for the last ID or the issued count
+//   issues nothing.
+//
+// Representation: the fixed node id, the last logical
+// timestamp and clock reading (both Option, None until
+// the first ID), the counter field of the last ID, the
+// last ID itself, and the lifetime issued count.
+// Contracts talk about the generator through specs.model
+// -- the (last_timestamp, counter, last_id, issued_total,
+// last_clock_reading) tuple -- and specs.next_model, never
+// about field layout. The ghost invariant (stated in
+// specs/ as `well_formed`) is: node and counter fit their
+// fields; nothing issued means no last ID; and once IDs
+// exist, the last ID encodes exactly (last_timestamp,
+// node, counter) with the logical timestamp never behind
+// the last clock reading. It discharges every arithmetic
+// obligation below, which is what makes #[total] honest:
+// - no overflow in the encoding (timestamp below 2^41,
+//   node below 2^10, counter below 2^12, so the packed ID
+//   stays below 2^63 and the sign bit stays zero);
+// - no overflow borrowing the next tick (the requires
+//   clause: the next logical timestamp must fit in 41
+//   bits -- the contract states the bound instead of
+//   assuming it away);
+// - no overflow on the issued count (next_id requires
+//   headroom for the increment).
+//
+// Contract style follows the Rattle guide: specs/
+// vocabulary, self.old/self.new, #[total] for no-panic +
+// termination.
+// https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md
+//
+// Status: written and reviewed against the guide. Machine-
+// checking needs the 32 GiB Rattle build; pending hardware.
+// The same contracts run today in ../../demos/monotonic_id.py
+// under contractcheck (runtime checking, not proof). Two
+// honest differences: the Python demo injects the clock as
+// a callable and raises on an out-of-range reading or an
+// exhausted timestamp field, while here the reading is an
+// argument bounded by requires clauses; and the Python demo
+// allows narrower node/counter widths so overflow is
+// reachable in a handful of IDs in tests, while this
+// program fixes the 41/10/12 layout (the demo's default).
+// The contract shape -- strictly increasing IDs, rollback
+// absorbed by the counter, overflow borrowing the next
+// logical tick, node preserved, decode round-tripping --
+// is the same in both.
+
+#[derive(Drop)]
+pub struct MonotonicIdGenerator {
+    node_id: u64,
+    last_timestamp: Option<u64>,
+    counter: u64,
+    last_id: Option<u64>,
+    issued_total: u64,
+    last_clock_reading: Option<u64>,
+}
+
+impl MonotonicIdGenerator {
+    // A new generator has issued nothing: no last ID, no
+    // logical timestamp, and the issued count at zero. The
+    // node id must fit its 10-bit field.
+    #[total]
+    pub fn new(node_id: u64) -> MonotonicIdGenerator
+        requires {
+            node_id < 1024
+        }
+        ensures {
+            specs.model result ≡ (None, 0, None, 0, None)
+            × specs.node_id result ≡ node_id
+            × specs.well_formed result
+        }
+    {
+        MonotonicIdGenerator {
+            node_id,
+            last_timestamp: None,
+            counter: 0,
+            last_id: None,
+            issued_total: 0,
+            last_clock_reading: None,
+        }
+    }
+
+    // Return the next ID for clock reading `now`: strictly
+    // greater than every ID returned before, whatever the
+    // clock did. A reading ahead of the last logical
+    // timestamp starts that tick at counter 0; a same-tick
+    // or rolled-back reading keeps the logical timestamp
+    // and increments the counter; counter overflow borrows
+    // the next logical tick instead of wrapping. Following
+    // the raw clock here would repeat IDs after a rollback;
+    // the ensures clause against specs.next_model is what
+    // forbids it.
+    #[total]
+    pub fn next_id(&mut self, now: u64) -> u64
+        requires {
+            now < 2199023255552
+            × specs.next_timestamp self.old now < 2199023255552
+            × specs.issued_total self.old + 1
+                ≤ 18446744073709551615
+        }
+        ensures {
+            result ≡ specs.next_id_value self.old now
+            × specs.model self.new ≡ specs.next_model self.old now
+            × specs.node_id self.new ≡ specs.node_id self.old
+            × specs.well_formed self.new
+        }
+    {
+        let (timestamp, counter) = match self.last_timestamp {
+            None => (now, 0),
+            Some(last) => {
+                if last < now {
+                    (now, 0)
+                } else if self.counter + 1 < 4096 {
+                    (last, self.counter + 1)
+                } else {
+                    // Borrow the next logical tick rather
+                    // than wrap the counter to a repeat.
+                    (last + 1, 0)
+                }
+            }
+        };
+        let id = timestamp * 4194304 + self.node_id * 4096 + counter;
+        self.last_timestamp = Some(timestamp);
+        self.counter = counter;
+        self.last_id = Some(id);
+        self.issued_total += 1;
+        self.last_clock_reading = Some(now);
+        id
+    }
+
+    // Pack (timestamp, this node, counter) into an ID.
+    // Pure: asking changes nothing, and decode of the
+    // result returns exactly these fields.
+    #[total]
+    pub fn encode(&self, timestamp: u64, counter: u64) -> u64
+        requires {
+            timestamp < 2199023255552
+            × counter < 4096
+        }
+        ensures {
+            result ≡ specs.encode_value (specs.node_id self.now)
+                timestamp counter
+            × result < 9223372036854775808
+        }
+    {
+        timestamp * 4194304 + self.node_id * 4096 + counter
+    }
+
+    // Unpack an ID into (timestamp, node, counter). Pure:
+    // asking changes nothing, and re-encoding the fields
+    // reproduces the ID. IDs are below 2^63: the sign bit
+    // is always zero.
+    #[total]
+    pub fn decode(&self, id: u64) -> (u64, u64, u64)
+        requires {
+            id < 9223372036854775808
+        }
+        ensures {
+            result ≡ specs.decode_value id
+        }
+    {
+        (id / 4194304, (id / 4096) % 1024, id % 4096)
+    }
+
+    // The last ID issued, or None before the first. Pure:
+    // asking issues nothing.
+    #[total]
+    pub fn last_id(&self) -> Option<u64>
+        ensures {
+            result ≡ specs.last_id self.now
+        }
+    {
+        self.last_id
+    }
+
+    // How many IDs this generator has issued. Pure.
+    #[total]
+    pub fn issued_total(&self) -> u64
+        ensures {
+            result ≡ specs.issued_total self.now
+        }
+    {
+        self.issued_total
+    }
+
+    // The fixed node/worker id preserved in every ID.
+    #[total]
+    pub fn node_id(&self) -> u64
+        ensures {
+            result ≡ specs.node_id self.now
+        }
+    {
+        self.node_id
+    }
+}

@@ -1,0 +1,172 @@
+-- Contract vocabulary for monotonic-id, following the
+-- guide's specs/Lib.antt pattern. Contracts see
+-- mathematical values: the generator is its model tuple
+-- (last_timestamp, counter, last_id, issued_total,
+-- last_clock_reading) and its fixed node id -- never field
+-- layout. last_timestamp, last_id, and last_clock_reading
+-- are None together before the first ID and set together
+-- after it. Reviewing `next_timestamp` and `next_counter`
+-- is reviewing the contract: if next_timestamp followed
+-- the raw clock reading, every ensures clause would prove
+-- a generator that goes backwards after a rollback; if
+-- next_counter wrapped modulo 4096, every clause would
+-- prove a generator that repeats its first ID of the tick
+-- on the 4097th call. The monotonicity discipline lives
+-- in these definitions.
+
+from Prim.Native.Nat use ℕ
+
+-- The fixed node/worker id, preserved in every encoding.
+-- Set at construction, never changed; every ensures clause
+-- states that. Distinct nodes are what keep two workers'
+-- ID spaces disjoint.
+abbrev pub node_id : MonotonicIdGenerator → ℕ
+
+node_id g = g.node_id
+
+abbrev pub last_timestamp : MonotonicIdGenerator → Option ℕ
+
+last_timestamp g = g.last_timestamp
+
+abbrev pub counter : MonotonicIdGenerator → ℕ
+
+counter g = g.counter
+
+abbrev pub last_id : MonotonicIdGenerator → Option ℕ
+
+last_id g = g.last_id
+
+abbrev pub issued_total : MonotonicIdGenerator → ℕ
+
+issued_total g = g.issued_total
+
+abbrev pub last_clock_reading : MonotonicIdGenerator → Option ℕ
+
+last_clock_reading g = g.last_clock_reading
+
+-- The model: everything about the generator that can
+-- change. The issued count and the last clock reading are
+-- part of the model, not decoration: they are what make
+-- "the logical timestamp never fell behind the clock, and
+-- every call issued exactly one ID" clauses instead of
+-- comments.
+abbrev pub model :
+    MonotonicIdGenerator → (Option ℕ × ℕ × Option ℕ × ℕ × Option ℕ)
+
+model g =
+    ( g.last_timestamp, g.counter, g.last_id
+    , g.issued_total, g.last_clock_reading )
+
+-- The packing: 41 timestamp bits, 10 node bits, 12 counter
+-- bits, below a zero sign bit. Written as multiplication
+-- so the ordering argument is arithmetic: the encoding is
+-- strictly increasing in (timestamp, counter) for a fixed
+-- node, because one timestamp step (2^22) outweighs every
+-- node and counter value together (below 2^22), and one
+-- counter step outweighs nothing below it.
+abbrev pub encode_value : ℕ → ℕ → ℕ → ℕ
+
+encode_value node timestamp counter =
+    timestamp * 4194304 + node * 4096 + counter
+
+-- The unpacking, field by field. decode_value of an
+-- encode_value is the original triple exactly when each
+-- field fits its width -- the round-trip clause, and the
+-- reason the requires clauses bound the fields.
+abbrev pub decode_value : ℕ → (ℕ × ℕ × ℕ)
+
+decode_value id =
+    (id / 4194304, (id / 4096) % 1024, id % 4096)
+
+-- The logical timestamp of the next ID for clock reading
+-- `now`: the reading itself when it is ahead of the last
+-- logical timestamp (or there is none); the last logical
+-- timestamp when the reading is on or behind it -- same
+-- tick or rollback, the logical clock never goes
+-- backwards; and the last logical timestamp plus one when
+-- the counter would overflow, borrowing the next tick
+-- rather than wrapping.
+abbrev pub next_timestamp : MonotonicIdGenerator → ℕ → ℕ
+
+next_timestamp g now =
+    match g.last_timestamp with
+    | None → now
+    | Some last →
+        if last < now then now
+        else if g.counter + 1 < 4096 then last
+        else last + 1
+
+-- The counter of the next ID, arm for arm with
+-- next_timestamp: zero on a fresh or borrowed tick, one
+-- more than the last counter on a held tick. There is no
+-- modulo arm: wrapping is exactly what this definition
+-- refuses to say.
+abbrev pub next_counter : MonotonicIdGenerator → ℕ → ℕ
+
+next_counter g now =
+    match g.last_timestamp with
+    | None → 0
+    | Some last →
+        if last < now then 0
+        else if g.counter + 1 < 4096 then g.counter + 1
+        else 0
+
+-- The next ID itself: the encoding of the next logical
+-- timestamp and counter under the fixed node. Strictly
+-- greater than the last ID whenever one exists, because
+-- (next_timestamp, next_counter) is lexicographically
+-- greater than (last_timestamp, counter) in every arm and
+-- encode_value preserves that order for a fixed node.
+abbrev pub next_id_value : MonotonicIdGenerator → ℕ → ℕ
+
+next_id_value g now =
+    encode_value g.node_id (next_timestamp g now)
+        (next_counter g now)
+
+-- What issuing an ID for clock reading `now` does to the
+-- model: the logical timestamp and counter step as above,
+-- the last ID is the encoding of the new pair, the issued
+-- count grows by exactly one, and the reading is recorded
+-- so well_formed can state the logical timestamp never
+-- fell behind it.
+abbrev pub next_model :
+    MonotonicIdGenerator → ℕ
+    → (Option ℕ × ℕ × Option ℕ × ℕ × Option ℕ)
+
+next_model g now =
+    ( Some (next_timestamp g now), next_counter g now
+    , Some (next_id_value g now), g.issued_total + 1
+    , Some now )
+
+-- The ghost invariant every MonotonicIdGenerator carries:
+-- the node id and counter fit their fields; nothing issued
+-- means no last timestamp, ID, or reading; and once IDs
+-- exist, the last ID is exactly the encoding of
+-- (last_timestamp, node, counter), the logical timestamp
+-- fits its 41 bits, and it is never behind the last clock
+-- reading -- a rollback was absorbed by the counter, never
+-- by going backwards. `new` establishes it; next_id
+-- preserves it. The encoding equation is what makes
+-- "greater than the last ID" checkable from the model
+-- alone.
+abbrev pub well_formed : MonotonicIdGenerator → Prop
+
+well_formed g =
+    g.node_id < 1024
+    × g.counter < 4096
+    × ( match g.last_timestamp with
+        | Some ts →
+            match g.last_id with
+            | Some id →
+                match g.last_clock_reading with
+                | Some reading →
+                    reading ≤ ts
+                    × ts < 2199023255552
+                    × id ≡ encode_value g.node_id ts g.counter
+                    × 0 < g.issued_total
+                | None → False
+            | None → False
+        | None →
+            g.last_id ≡ None
+            × g.last_clock_reading ≡ None
+            × g.issued_total ≡ 0 )
