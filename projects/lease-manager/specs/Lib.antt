@@ -1,0 +1,285 @@
+-- Contract vocabulary for lease-manager, following the
+-- guide's specs/Lib.antt pattern. Contracts see mathematical
+-- values: the manager is its model tuple (now,
+-- next_generation, stored leases), where a lease is a
+-- (resource, holder, generation, expiry) quadruple of
+-- naturals and stored leases are sorted by resource.
+-- Reviewing `after_acquire`, `after_renew`, and
+-- `after_release` is reviewing the contract: if
+-- `after_renew` omitted the expiry test, every ensures
+-- clause would prove a manager that resurrects dead leases;
+-- if `after_release` omitted the holder and generation
+-- tests, every clause would prove a manager where a stale
+-- holder frees a successor's lease. The exclusivity and
+-- staleness discipline lives in these definitions.
+
+from Prim.Native.Nat use ℕ
+
+from std.List use length, nth
+
+abbrev pub now : LeaseManager → ℕ
+
+now manager = manager.now
+
+abbrev pub next_generation : LeaseManager → ℕ
+
+next_generation manager = manager.next_generation
+
+abbrev pub leases : LeaseManager → List (ℕ × ℕ × ℕ × ℕ)
+
+leases manager = manager.leases
+
+abbrev pub lease_resource : LeaseManager → ℕ → ℕ
+
+lease_resource manager i = (nth manager.leases i).resource
+
+-- The model: everything about the manager that can change.
+-- The generation counter is part of the model, not
+-- decoration: it is what makes "a failed acquire consumes no
+-- generation, and generations are never reused" a clause
+-- instead of a comment.
+abbrev pub model :
+    LeaseManager → (ℕ × ℕ × List (ℕ × ℕ × ℕ × ℕ))
+
+model manager =
+    ( manager.now, manager.next_generation, manager.leases )
+
+-- The stored lease on a resource, live or dead, or None.
+-- At most one exists (well_formed), so this is a function of
+-- the resource alone.
+abbrev pub stored : List (ℕ × ℕ × ℕ × ℕ) → ℕ
+    → Option (ℕ × ℕ × ℕ × ℕ)
+
+stored [] resource = None
+
+stored (lease :: rest) resource =
+    if lease.resource ≡ resource
+    then Some lease
+    else stored rest resource
+
+-- A lease is live exactly while the clock is before its
+-- expiry; at the expiry tick it is already dead. Every
+-- clause that says "live" means this definition.
+abbrev pub is_live : ℕ → (ℕ × ℕ × ℕ × ℕ) → Bool
+
+is_live now lease = now < lease.expiry
+
+-- The live leases, in stored (resource) order. Dead leases
+-- are filtered out here and nowhere else: storage keeps
+-- them, observation never reports them.
+abbrev pub live : ℕ → List (ℕ × ℕ × ℕ × ℕ)
+    → List (ℕ × ℕ × ℕ × ℕ)
+
+live now [] = []
+
+live now (lease :: rest) =
+    if is_live now lease
+    then lease :: live now rest
+    else live now rest
+
+-- Place a lease into the stored list in resource order,
+-- replacing any stored lease on the same resource. This is
+-- the one rebuilding step behind acquire (absent or expired
+-- resource) and renew (same resource, restated expiry).
+abbrev pub place : (ℕ × ℕ × ℕ × ℕ) → List (ℕ × ℕ × ℕ × ℕ)
+    → List (ℕ × ℕ × ℕ × ℕ)
+
+place fresh [] = [ fresh ]
+
+place fresh (lease :: rest) =
+    if fresh.resource ≡ lease.resource
+    then fresh :: rest
+    else if fresh.resource < lease.resource
+    then fresh :: lease :: rest
+    else lease :: place fresh rest
+
+-- The stored leases with a resource removed, order kept.
+-- The one rebuilding step behind release.
+abbrev pub without : ℕ → List (ℕ × ℕ × ℕ × ℕ)
+    → List (ℕ × ℕ × ℕ × ℕ)
+
+without resource [] = []
+
+without resource (lease :: rest) =
+    if lease.resource ≡ resource
+    then without resource rest
+    else lease :: without resource rest
+
+-- Whether acquire lands, and with what generation: None
+-- exactly when a live lease blocks the resource, whoever
+-- holds it; otherwise the next generation. There is no
+-- branch where a live lease is displaced.
+abbrev pub acquired_on_acquire : LeaseManager → ℕ → Option ℕ
+
+acquired_on_acquire manager resource =
+    match stored manager.leases resource with
+    | Some lease →
+        if is_live manager.now lease
+        then None
+        else Some manager.next_generation
+    | None → Some manager.next_generation
+
+-- What acquire does to the model: blocked is the identity,
+-- generation counter included; landed places the new lease
+-- (replacing any dead stored one) and steps the counter by
+-- exactly one, so generations are issued once and never
+-- reused.
+abbrev pub after_acquire : LeaseManager → ℕ → ℕ → ℕ
+    → (ℕ × ℕ × List (ℕ × ℕ × ℕ × ℕ))
+
+after_acquire manager resource holder ttl =
+    match acquired_on_acquire manager resource with
+    | None → model manager
+    | Some generation →
+        ( manager.now
+        , manager.next_generation + 1
+        , place
+            (resource, holder, generation, manager.now + ttl)
+            manager.leases )
+
+-- Whether renew succeeds: exactly when a live lease on the
+-- resource is held by the caller with the presented
+-- generation. The expiry test is in this definition; a
+-- renew that omitted it would resurrect dead leases.
+abbrev pub renewed_on_renew : LeaseManager → ℕ → ℕ → ℕ → Bool
+
+renewed_on_renew manager resource holder generation =
+    match stored manager.leases resource with
+    | Some lease →
+        is_live manager.now lease
+        × lease.holder ≡ holder
+        × lease.generation ≡ generation
+    | None → false
+
+-- What renew does to the model: success restates the expiry
+-- to now + ttl with holder and generation unchanged;
+-- failure is the identity.
+abbrev pub after_renew : LeaseManager → ℕ → ℕ → ℕ → ℕ
+    → (ℕ × ℕ × List (ℕ × ℕ × ℕ × ℕ))
+
+after_renew manager resource holder generation ttl =
+    if renewed_on_renew manager resource holder generation
+    then
+        ( manager.now
+        , manager.next_generation
+        , place
+            (resource, holder, generation, manager.now + ttl)
+            manager.leases )
+    else model manager
+
+-- Whether release succeeds: exactly when a live lease on
+-- the resource is held by the caller with the presented
+-- generation. The holder and generation tests are in this
+-- definition; a release that omitted them would let a stale
+-- holder free a successor's lease.
+abbrev pub released_on_release : LeaseManager → ℕ → ℕ → ℕ
+    → Bool
+
+released_on_release manager resource holder generation =
+    match stored manager.leases resource with
+    | Some lease →
+        is_live manager.now lease
+        × lease.holder ≡ holder
+        × lease.generation ≡ generation
+    | None → false
+
+-- What release does to the model: success removes the
+-- lease; failure is the identity.
+abbrev pub after_release : LeaseManager → ℕ → ℕ → ℕ
+    → (ℕ × ℕ × List (ℕ × ℕ × ℕ × ℕ))
+
+after_release manager resource holder generation =
+    if released_on_release manager resource holder generation
+    then
+        ( manager.now
+        , manager.next_generation
+        , without resource manager.leases )
+    else model manager
+
+-- What advance does to the model: the clock steps by
+-- exactly delta; leases and counter do not move. Expiry is
+-- lazy -- leases the jump carries past their expiry stay
+-- stored, and `live` stops reporting them.
+abbrev pub after_advance : LeaseManager → ℕ
+    → (ℕ × ℕ × List (ℕ × ℕ × ℕ × ℕ))
+
+after_advance manager delta =
+    ( manager.now + delta
+    , manager.next_generation
+    , manager.leases )
+
+-- The live holder of a resource, or None. A dead stored
+-- lease reports None: expiry is exact in observation even
+-- though it is lazy in storage.
+abbrev pub holder_of : LeaseManager → ℕ → Option ℕ
+
+holder_of manager resource =
+    match stored manager.leases resource with
+    | Some lease →
+        if is_live manager.now lease
+        then Some lease.holder
+        else None
+    | None → None
+
+abbrev pub snapshot_of : LeaseManager → List (ℕ × ℕ × ℕ × ℕ)
+
+snapshot_of manager = live manager.now manager.leases
+
+-- Resources strictly increasing in the stored list: at most
+-- one stored lease per resource, in resource order, so
+-- `stored` and `snapshot_of` are functions of the resource
+-- alone and snapshot order is sorted by construction.
+abbrev pub resources_sorted : List (ℕ × ℕ × ℕ × ℕ) → Prop
+
+resources_sorted [] = True
+
+resources_sorted [ lease ] = True
+
+resources_sorted (first :: second :: rest) =
+    first.resource < second.resource
+    × resources_sorted (second :: rest)
+
+-- Every stored generation below the counter: a fresh
+-- generation is therefore greater than every generation
+-- ever issued and still stored, and -- because the counter
+-- only steps on a landed acquire and never resets -- than
+-- every generation issued at all. This is the fencing
+-- property clause 7 states.
+abbrev pub generations_below : List (ℕ × ℕ × ℕ × ℕ) → ℕ
+    → Prop
+
+generations_below [] counter = True
+
+generations_below (lease :: rest) counter =
+    0 < lease.generation
+    × lease.generation < counter
+    × generations_below rest counter
+
+-- Generations distinct across stored leases: one generation
+-- names at most one stored lease. Together with
+-- generations_below and the counter's monotonicity, a
+-- generation names one lease for all time.
+abbrev pub generations_distinct : List (ℕ × ℕ × ℕ × ℕ) → Prop
+
+generations_distinct [] = True
+
+generations_distinct (lease :: rest) =
+    (∀ other. other ∈ rest → other.generation ≢ lease.generation)
+    × generations_distinct rest
+
+-- The ghost invariant every LeaseManager carries: stored
+-- leases sorted by resource with at most one per resource,
+-- generations positive, distinct, and below the counter,
+-- and the counter itself at least 1. `new` establishes it;
+-- acquire, renew, release, and advance preserve it.
+-- Reviewing this definition is part of reviewing the
+-- contract: without resources_sorted, exclusivity would have
+-- no fixed meaning; without generations_below, a fresh
+-- generation could collide with a stale holder's token.
+abbrev pub well_formed : LeaseManager → Prop
+
+well_formed manager =
+    0 < manager.next_generation
+    × resources_sorted manager.leases
+    × generations_below manager.leases manager.next_generation
+    × generations_distinct manager.leases

@@ -1,0 +1,461 @@
+// lease-manager: leases on named resources, held by named
+// holders, on an integer logical clock, where a stale holder
+// releasing or renewing over a successor's lease is a
+// contract violation, not a split-brain incident to find in
+// production.
+//
+// The contract, in plain English:
+// - Clock and expiry: time starts at 0 and moves only by
+//   advance(delta), delta >= 0, by exactly delta. A lease
+//   acquired or renewed at `now` with `ttl` expires at
+//   now + ttl and is live exactly while now < expiry; at
+//   the expiry tick it is already dead.
+// - Exclusivity: acquire(resource, holder, ttl) succeeds
+//   exactly when the resource has no live lease (absent,
+//   expired, or released). Success records the holder,
+//   expiry now + ttl, and a fresh fencing generation
+//   greater than every generation issued before, and
+//   returns that generation. Failure -- a live lease held
+//   by anyone, including the caller -- returns None and
+//   changes nothing, generation counter included.
+// - Expiry frees: once the clock reaches the expiry tick,
+//   the resource is acquirable by anyone, the old holder
+//   keeps no rights, and holder() reports None. Expiry is
+//   lazy in storage and exact in observation: a dead lease
+//   is never reported live and never blocks an acquire.
+// - Renew only by the current holder, before expiry:
+//   renew succeeds exactly when a live lease on the
+//   resource is held by the caller with the presented
+//   generation; success sets the expiry to now + ttl (from
+//   the renew time, even if that is sooner than the old
+//   expiry -- renew restates the lease, it does not promise
+//   extension) with holder and generation unchanged. A
+//   non-holder, a wrong or stale generation, an expired
+//   lease, or no lease returns false and changes nothing.
+//   Renewing after expiry is not a resurrection: the caller
+//   must acquire again and take a new generation.
+// - Release only by the current holder: release succeeds
+//   exactly when a live lease is held by the caller with
+//   the presented generation; success removes it and the
+//   resource is immediately acquirable. A stale holder --
+//   lease expired and since taken by a successor, even a
+//   successor with the same holder id but a newer
+//   generation -- cannot release the successor's lease;
+//   neither can a non-holder, a wrong generation, or a
+//   release after expiry. Failure returns false and changes
+//   nothing.
+// - Queries report exactly and mutate nothing:
+//   holder(resource) is the live holder or None; snapshot()
+//   is exactly the live leases sorted by resource; now() is
+//   the clock. Asking does not purge, renew, or free.
+// - Accounting: generations are issued in strictly
+//   increasing order, one per successful acquire, never
+//   reused across release, expiry, or reacquisition, so a
+//   generation names one lease for all time. At most one
+//   lease is stored per resource. Every failed operation
+//   changes nothing at all, clock and generation counter
+//   included.
+//
+// Representation: the logical clock, the next fencing
+// generation to issue, and the stored leases sorted by
+// resource (expired leases stay stored until an acquire
+// replaces them). Contracts talk about the manager through
+// specs.model -- the (now, next_generation, stored leases)
+// tuple -- and the after_acquire / after_renew /
+// after_release spec functions, never about field layout.
+// The ghost invariant (stated in specs/ as `well_formed`) is:
+// resources distinct, generations distinct and below the
+// counter, expiries valid ticks. It discharges the
+// arithmetic below, which is what makes #[total] honest:
+// - no overflow in now + ttl or now + delta (the requires
+//   clauses state those bounds instead of assuming them
+//   away);
+// - no overflow issuing a generation (acquire requires
+//   counter headroom).
+//
+// Contract style follows the Rattle guide: specs/
+// vocabulary, self.old/self.new, #[total] for no-panic +
+// termination.
+// https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md
+//
+// Status: written and reviewed against the guide. Machine-
+// checking needs the 32 GiB Rattle build; pending hardware.
+// The same contracts run today in ../../demos/lease_manager.py
+// under contractcheck (runtime checking, not proof). Two
+// honest differences: the Python demo raises ValueError on
+// bad ids and ttl where this program's u64 types and
+// requires clauses state the bounds, and Python raises
+// OverflowError only on the path that would actually
+// overflow (a blocked acquire returns None even at the
+// clock's edge) where the requires clauses here state the
+// bounds unconditionally. The contract shape -- exclusivity,
+// expiry freeing, renew and release only by the current
+// holder with the current generation, stale holders powerless
+// -- is the same in both.
+
+#[derive(Drop)]
+pub struct Lease {
+    resource: u64,
+    holder: u64,
+    // Fencing generation: issued in increasing order by
+    // successful acquires only, never reused. This is what
+    // distinguishes a current holder from a stale one with
+    // the same holder id.
+    generation: u64,
+    expiry: u64,
+}
+
+#[derive(Drop)]
+pub struct LeaseManager {
+    // Stored leases sorted by resource, at most one per
+    // resource. Expired leases stay until an acquire
+    // replaces them; they are never live.
+    leases: Vec<Lease>,
+    now: u64,
+    next_generation: u64,
+}
+
+impl LeaseManager {
+    // A new manager: clock at 0, no leases, first generation
+    // to issue is 1.
+    #[total]
+    pub fn new() -> LeaseManager
+        ensures {
+            specs.model result ≡ (0, 1, [])
+            × specs.well_formed result
+        }
+    {
+        LeaseManager {
+            leases: Vec::new(),
+            now: 0,
+            next_generation: 1,
+        }
+    }
+
+    // Take the lease on `resource` for `ttl` ticks. Returns
+    // the fencing generation, or None -- changing nothing,
+    // generation counter included -- if a live lease blocks
+    // it. An expired stored lease blocks nothing and is
+    // replaced.
+    #[total]
+    pub fn acquire(
+        &mut self,
+        resource: u64,
+        holder: u64,
+        ttl: u64,
+    ) -> Option<u64>
+        requires {
+            0 < ttl
+            × specs.now self.old + ttl
+                ≤ 18446744073709551615
+            × specs.next_generation self.old
+                < 18446744073709551615
+        }
+        ensures {
+            result ≡ specs.acquired_on_acquire
+                self.old resource
+            × specs.model self.new
+                ≡ specs.after_acquire
+                    self.old resource holder ttl
+            × specs.well_formed self.new
+        }
+    {
+        match self.find(resource) {
+            Ok(i) => {
+                if self.now < self.leases.at(i).expiry {
+                    // Live lease: blocked, whoever holds it.
+                    // Return before any mutation.
+                    None
+                } else {
+                    // Expired: replace the dead lease with a
+                    // fresh generation.
+                    let generation = self.next_generation;
+                    self.next_generation += 1;
+                    self.leases = self.placed(Lease {
+                        resource,
+                        holder,
+                        generation,
+                        expiry: self.now + ttl,
+                    });
+                    Some(generation)
+                }
+            }
+            Err(()) => {
+                let generation = self.next_generation;
+                self.next_generation += 1;
+                self.leases = self.placed(Lease {
+                    resource,
+                    holder,
+                    generation,
+                    expiry: self.now + ttl,
+                });
+                Some(generation)
+            }
+        }
+    }
+
+    // Restate a live lease's expiry to now + ttl. True only
+    // for the current holder with the current generation
+    // before expiry; false, changing nothing, otherwise --
+    // including after expiry, where renew is not a
+    // resurrection.
+    #[total]
+    pub fn renew(
+        &mut self,
+        resource: u64,
+        holder: u64,
+        generation: u64,
+        ttl: u64,
+    ) -> bool
+        requires {
+            0 < ttl
+            × specs.now self.old + ttl
+                ≤ 18446744073709551615
+        }
+        ensures {
+            result ≡ specs.renewed_on_renew
+                self.old resource holder generation
+            × specs.model self.new
+                ≡ specs.after_renew
+                    self.old resource holder generation ttl
+            × specs.well_formed self.new
+        }
+    {
+        match self.find(resource) {
+            Ok(i) => {
+                let current = self.leases.at(i);
+                if self.now < current.expiry
+                    && current.holder == holder
+                    && current.generation == generation
+                {
+                    self.leases = self.placed(Lease {
+                        resource,
+                        holder,
+                        generation,
+                        expiry: self.now + ttl,
+                    });
+                    true
+                } else {
+                    // Non-holder, stale generation, or
+                    // expired: return before any mutation.
+                    false
+                }
+            }
+            Err(()) => false,
+        }
+    }
+
+    // Give up a live lease. True only for the current holder
+    // with the current generation before expiry; a stale
+    // holder cannot release a successor's lease.
+    #[total]
+    pub fn release(
+        &mut self,
+        resource: u64,
+        holder: u64,
+        generation: u64,
+    ) -> bool
+        ensures {
+            result ≡ specs.released_on_release
+                self.old resource holder generation
+            × specs.model self.new
+                ≡ specs.after_release
+                    self.old resource holder generation
+            × specs.well_formed self.new
+        }
+    {
+        match self.find(resource) {
+            Ok(i) => {
+                let current = self.leases.at(i);
+                if self.now < current.expiry
+                    && current.holder == holder
+                    && current.generation == generation
+                {
+                    self.leases = self.without(resource);
+                    true
+                } else {
+                    // Stale holder, non-holder, wrong
+                    // generation, or expired: return before
+                    // any mutation.
+                    false
+                }
+            }
+            Err(()) => false,
+        }
+    }
+
+    // Move the logical clock forward by `delta` ticks and
+    // return the new time. Time never goes backwards; expiry
+    // is lazy, so leases the jump carries past their expiry
+    // stay stored but dead.
+    #[total]
+    pub fn advance(&mut self, delta: u64) -> u64
+        requires {
+            specs.now self.old + delta
+                ≤ 18446744073709551615
+        }
+        ensures {
+            result ≡ specs.now self.old + delta
+            × specs.model self.new
+                ≡ specs.after_advance self.old delta
+            × specs.well_formed self.new
+        }
+    {
+        self.now += delta;
+        self.now
+    }
+
+    // The live holder of `resource`, or None. Pure: asking
+    // changes nothing and frees nothing.
+    #[total]
+    pub fn holder(&self, resource: u64) -> Option<u64>
+        ensures {
+            result ≡ specs.holder_of self.now resource
+        }
+    {
+        match self.find(resource) {
+            Ok(i) => {
+                let current = self.leases.at(i);
+                if self.now < current.expiry {
+                    Some(current.holder)
+                } else {
+                    None
+                }
+            }
+            Err(()) => None,
+        }
+    }
+
+    // Live leases sorted by resource. Pure.
+    #[total]
+    pub fn snapshot(&self) -> Vec<Lease>
+        ensures {
+            result ≡ specs.snapshot_of self.now
+        }
+    {
+        let mut out: Vec<Lease> = Vec::new();
+        let mut i = 0;
+        while i < self.leases.len() {
+            let lease = self.leases.at(i);
+            if self.now < lease.expiry {
+                out.push(Lease {
+                    resource: lease.resource,
+                    holder: lease.holder,
+                    generation: lease.generation,
+                    expiry: lease.expiry,
+                });
+            }
+            i += 1;
+        }
+        out
+    }
+
+    // The logical clock. Pure.
+    #[total]
+    pub fn now(&self) -> u64
+        ensures {
+            result ≡ specs.now self.now
+        }
+    {
+        self.now
+    }
+
+    // The stored leases with `lease` placed in resource
+    // order, replacing any stored lease on the same
+    // resource. This is the one rebuilding step behind
+    // acquire and renew, so its contract is stated once.
+    #[total]
+    fn placed(&self, lease: Lease) -> Vec<Lease>
+        ensures {
+            result ≡ specs.place lease (specs.leases self.now)
+        }
+    {
+        let mut out: Vec<Lease> = Vec::new();
+        let mut done = false;
+        let mut i = 0;
+        while i < self.leases.len() {
+            let current = self.leases.at(i);
+            if current.resource == lease.resource {
+                out.push(Lease {
+                    resource: lease.resource,
+                    holder: lease.holder,
+                    generation: lease.generation,
+                    expiry: lease.expiry,
+                });
+                done = true;
+            } else {
+                if !done && lease.resource < current.resource {
+                    out.push(Lease {
+                        resource: lease.resource,
+                        holder: lease.holder,
+                        generation: lease.generation,
+                        expiry: lease.expiry,
+                    });
+                    done = true;
+                }
+                out.push(Lease {
+                    resource: current.resource,
+                    holder: current.holder,
+                    generation: current.generation,
+                    expiry: current.expiry,
+                });
+            }
+            i += 1;
+        }
+        if !done {
+            out.push(Lease {
+                resource: lease.resource,
+                holder: lease.holder,
+                generation: lease.generation,
+                expiry: lease.expiry,
+            });
+        }
+        out
+    }
+
+    // The stored leases with `resource` removed, order kept.
+    // The one rebuilding step behind release.
+    #[total]
+    fn without(&self, resource: u64) -> Vec<Lease>
+        ensures {
+            result ≡ specs.without resource
+                (specs.leases self.now)
+        }
+    {
+        let mut out: Vec<Lease> = Vec::new();
+        let mut i = 0;
+        while i < self.leases.len() {
+            let current = self.leases.at(i);
+            if current.resource != resource {
+                out.push(Lease {
+                    resource: current.resource,
+                    holder: current.holder,
+                    generation: current.generation,
+                    expiry: current.expiry,
+                });
+            }
+            i += 1;
+        }
+        out
+    }
+
+    #[total]
+    fn find(&self, resource: u64) -> Result<usize, ()>
+        ensures {
+            (result ≡ Ok i → i < length self.now.leases
+                 × specs.lease_resource self.now i ≡ resource)
+            × (result is Err _ → ∀ i.
+                 i < length self.now.leases →
+                 specs.lease_resource self.now i ≢ resource)
+        }
+    {
+        let mut i = 0;
+        while i < self.leases.len() {
+            if self.leases.at(i).resource == resource {
+                return Ok(i);
+            }
+            i += 1;
+        }
+        Err(())
+    }
+}

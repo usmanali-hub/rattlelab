@@ -1,0 +1,162 @@
+-- Proof obligations for lease-manager, in the guide's
+-- `needs`-record shape. Sketch of obligations and discharge
+-- routes; not yet machine-checked (see ../README.md,
+-- Status). Every obligation below is listed so the pending
+-- machine check has a checklist; none is claimed discharged
+-- until AnTT accepts it. The lemmas marked "handwritten"
+-- need induction over the stored-lease list.
+
+from RattleGenerated.Prelude use ThisTarget
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.lease_manager.crate.needs as needs
+
+-- Shared lemmas about the stored-lease list. Stated here so
+-- they are not smuggled into the per-function obligations:
+-- - stored_cases: stored leases resource is Some lease
+--   exactly when lease is in the list with that resource,
+--   and None exactly when no stored lease has it; with
+--   resources_sorted the Some lease is unique. By induction
+--   on the list. Every operation's case split reads off
+--   this.
+-- - place_sorted / place_stored (handwritten, induction on
+--   the list): placing a lease into a resources_sorted list
+--   keeps it sorted, and stored of the result at the placed
+--   resource is the placed lease, while stored at every
+--   other resource is unchanged. The replace arm is where
+--   an expired lease is displaced by its successor and a
+--   renewed lease restates its expiry; the frame half --
+--   other resources untouched -- is the exclusivity
+--   discipline for unrelated leases.
+-- - place_generations (handwritten, induction): if every
+--   stored generation is below the counter and distinct,
+--   placing a lease whose generation is the counter (acquire)
+--   or an already-stored generation (renew) preserves
+--   generations_below against the stepped or unstepped
+--   counter respectively, and generations_distinct. The
+--   acquire arm is the fencing lemma: the fresh generation
+--   exceeds every stored one, so no stale token can match
+--   the new lease.
+-- - without_sorted / without_stored (handwritten,
+--   induction): removing a resource keeps the list sorted,
+--   stored at that resource becomes None, and stored
+--   elsewhere is unchanged.
+-- - live_filter: live now leases is exactly the stored
+--   leases with expiry ahead of now, in resource order, by
+--   induction; a lease whose expiry the clock has reached
+--   is absent from snapshot_of and holder_of reports None
+--   for it. This is expiry exact in observation.
+-- - failure_identity: after_acquire on a blocked resource,
+--   after_renew and after_release on a failed test, are the
+--   model itself by definition, counter included. Every
+--   "changes nothing" clause is this unfolding plus the
+--   return preceding any mutation in the program.
+
+-- `new`: the model is the constructor tuple by definition,
+-- and well_formed is the empty list's vacuous clauses plus
+-- the counter at 1.
+pub new {𝓁} : needs.new-needs {𝓁}
+
+new = record { returns = λ known. grind_qf }
+
+-- `acquire`: a case split on the stored lease, arm for arm
+-- with specs.acquired_on_acquire.
+-- - Live lease stored: acquired_on_acquire is None and
+--   after_acquire is the identity; the return precedes any
+--   mutation, so the holder -- whoever it is, including
+--   the caller -- keeps the lease and no generation is
+--   consumed.
+-- - Expired lease stored or none: the placed lease is
+--   place's contract, the returned generation is the old
+--   counter, and the counter steps by one. place_sorted and
+--   place_generations give well_formed; generations_below
+--   on the old state is what makes the fresh generation
+--   greater than every token a stale holder could present.
+-- The requires clauses are the no-overflow obligations on
+-- now + ttl and the counter step.
+pub acquire {𝓁} : needs.acquire-needs {𝓁}
+
+acquire = record { returns = λ known. elim known.match-find.branch [ inl way ↦ elim way.if-live.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] | inr way ↦ grind_qf ] }
+
+-- `renew`: a case split on renewed_on_renew's three tests.
+-- - All pass (live, holder matches, generation matches):
+--   the placed lease differs from the stored one only in
+--   expiry, place_stored identifies it as the resource's
+--   lease afterwards, and place_generations with the
+--   unstepped counter preserves well_formed -- the
+--   generation was already below the counter.
+-- - Any test fails -- expired, non-holder, stale or wrong
+--   generation, absent: after_renew is the identity and the
+--   return precedes any mutation. The expired arm is the
+--   no-resurrection clause: is_live is false at and after
+--   the expiry tick, so a dead lease cannot be renewed
+--   back, only reacquired under a new generation.
+pub renew {𝓁} : needs.renew-needs {𝓁}
+
+renew = record { returns = λ known. elim known.match-find.branch [ inl way ↦ elim way.if-current.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] | inr way ↦ grind_qf ] }
+
+-- `release`: a case split on released_on_release's three
+-- tests, mirroring renew.
+-- - All pass: without_stored makes the resource absent
+--   afterwards -- immediately acquirable -- and
+--   without_sorted preserves well_formed.
+-- - Any test fails: after_release is the identity. The
+--   stale-holder arm is the one that matters: after expiry
+--   and reacquisition the stored lease carries a generation
+--   above the stale token (place_generations at the
+--   successor's acquire), so the generation test fails even
+--   when the holder id matches, and the successor's lease
+--   is untouched.
+pub release {𝓁} : needs.release-needs {𝓁}
+
+release = record { returns = λ known. elim known.match-find.branch [ inl way ↦ elim way.if-current.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] | inr way ↦ grind_qf ] }
+
+-- `advance`: the model equation is after_advance unfolded;
+-- leases and counter do not move, so well_formed is
+-- preserved as-is. Which leases are live changes only
+-- through live_filter reading the new clock -- expiry needs
+-- no mutation to take effect, which is why a jump past an
+-- expiry frees the resource with no cleanup step to prove.
+-- The requires clause is the no-overflow obligation on
+-- now + delta.
+pub advance {𝓁} : needs.advance-needs {𝓁}
+
+advance = record { returns = λ known. grind_qf }
+
+-- `holder` / `snapshot` / `now`: the results are holder_of,
+-- snapshot_of, and the clock by definition, with stored_cases
+-- and live_filter identifying the find result with the spec
+-- lookup. &self, so no frame obligation -- in particular,
+-- asking who holds a lease cannot free, renew, or purge it.
+pub holder {𝓁} : needs.holder-needs {𝓁}
+
+holder = record { returns = λ known. elim known.match-find.branch [ inl way ↦ elim way.if-live.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] | inr way ↦ grind_qf ] }
+
+pub snapshot {𝓁} : needs.snapshot-needs {𝓁}
+
+snapshot = record { returns = λ known. grind_qf }
+
+pub now {𝓁} : needs.now-needs {𝓁}
+
+now = record { returns = λ known. grind_qf }
+
+-- `placed` / `without` / `find`: loop invariants -- after i
+-- iterations the output holds the first i stored leases
+-- transformed as place / without prescribe, with the placed
+-- lease inserted or substituted exactly when its resource
+-- position has been reached; measure len - i decreases. At
+-- exit the output is the spec function unfolded. The step
+-- cases are induction on the remaining suffix, stated here
+-- so they are not smuggled into acquire, renew, and release.
+pub placed {𝓁} : needs.placed-needs {𝓁}
+
+placed = record { returns = λ known. grind_qf }
+
+pub without {𝓁} : needs.without-needs {𝓁}
+
+without = record { returns = λ known. grind_qf }
+
+pub find {𝓁} : needs.find-needs {𝓁}
+
+find = record { returns = λ known. grind_qf }
