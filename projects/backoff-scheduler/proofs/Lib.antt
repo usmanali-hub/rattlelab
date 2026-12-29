@@ -1,0 +1,133 @@
+-- Proof obligations for backoff-scheduler, in the guide's
+-- `needs`-record shape. Sketch of obligations and discharge
+-- routes; not yet machine-checked (see ../README.md,
+-- Status). Every obligation below is listed so the pending
+-- machine check has a checklist; none is claimed discharged
+-- until AnTT accepts it. The lemmas marked "handwritten"
+-- need induction on the attempt or the loop count.
+
+from RattleGenerated.Prelude use ThisTarget
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.backoff_scheduler.crate.needs as needs
+
+-- Shared lemmas about the nominal recurrence and the
+-- generator. Stated here so they are not smuggled into the
+-- per-function obligations:
+-- - nominal_capped: nominal_of base multiplier cap attempt
+--   ≤ cap, by induction on attempt (each step is a min with
+--   the cap). Every "never above the cap" clause is this
+--   lemma plus jitter_high.
+-- - nominal_monotone: nominal_of is non-decreasing in the
+--   attempt when multiplier ≥ 1, by induction; the capped
+--   arm stays at the cap, the uncapped arm multiplies by at
+--   least 1. This is the non-decreasing half of clause 1.
+-- - nominal_closed_form (handwritten, induction on attempt):
+--   nominal_of equals min(cap, base * multiplier^attempt)
+--   over the naturals. The step case splits on whether the
+--   previous nominal reached the cap. This connects the
+--   recurrence the contract states to the closed form the
+--   plain-English clause states, including at attempt
+--   10,000, where both sides are the cap (multiplier ≥ 2) or
+--   the base (multiplier = 1).
+-- - capped_loop (handwritten, induction on the remaining
+--   count): capped_nominal's loop, started at value =
+--   nominal_of attempt-so-far with the cap not yet reached,
+--   returns nominal_of at the full attempt. The early-stop
+--   arm is where value > cap / multiplier, i.e. one more
+--   multiplication passes the cap, so the recurrence's next
+--   step -- and every step after -- is the cap. The
+--   multiplier-1 and base-at-or-above-cap arms are the
+--   recurrence unfolded. Termination is the remaining count
+--   decreasing; the at-most-64-iterations bound is a
+--   performance fact (value at least doubles per step while
+--   below a u64 cap), not a proof obligation.
+-- - rng_step_nonzero: rng_step of a nonzero state below
+--   2^64 is nonzero -- xorshift is a bijection on nonzero
+--   states. This preserves well_formed across a draw.
+-- - draw_below_bound: draw_value state bound < bound for
+--   bound > 0, by the modulo in its definition. With
+--   jitter_low/jitter_high this gives the full and equal
+--   ranges: full draws below nominal + 1, equal adds the
+--   half to a draw below nominal - half + 1.
+-- - failure_identity: after_schedule on an exhausted attempt
+--   is the model itself by definition, generator state
+--   included. The "changes nothing" half of clause 3 is this
+--   unfolding plus the return preceding any mutation in the
+--   program.
+
+-- `new`: the model is the constructor tuple by definition,
+-- and well_formed is the requires clauses restated.
+pub new {𝓁} : needs.new-needs {𝓁}
+
+new = record { returns = λ known. grind_qf }
+
+-- `schedule`: a case split on the presented attempt against
+-- max_attempts, then on the jitter mode, arm for arm with
+-- specs.delay_on_schedule and specs.after_schedule.
+-- - Exhausted: delay_on_schedule is None and after_schedule
+--   is the identity; the return precedes any mutation, so
+--   counters and generator state are untouched.
+-- - Landed, mode none: the delay is capped_nominal's
+--   contract (nominal_of), no draw is taken, the pointer
+--   steps to attempt + 1. nominal_capped gives the bound.
+-- - Landed, jittered: draw_below's contract gives the value
+--   in range and the state advanced by exactly one rng_step;
+--   the draw counter steps by one. This arm is determinism:
+--   the result and the next state are functions of the old
+--   state alone, so a reseeding or double-drawing
+--   implementation cannot meet after_schedule.
+-- The requires clauses are the no-overflow obligations on
+-- attempt + 1 and the draw counter step; nominal + 1 in the
+-- full-jitter bound cannot overflow because nominal ≤ cap
+-- and `new` requires cap < u64::MAX, stated there rather
+-- than assumed away here.
+pub schedule {𝓁} : needs.schedule-needs {𝓁}
+
+schedule = record { returns = λ known. elim known.match-exhausted.branch [ inl way ↦ grind_qf | inr way ↦ elim way.match-jitter.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] ] }
+
+-- `nominal_delay`: capped_nominal's contract unfolded, plus
+-- nominal_capped for the bound. &self, so no frame
+-- obligation -- asking the nominal cannot consume a draw.
+pub nominal_delay {𝓁} : needs.nominal_delay-needs {𝓁}
+
+nominal_delay = record { returns = λ known. grind_qf }
+
+-- `reset`: the model equation is after_reset unfolded; the
+-- configuration is untouched, so well_formed is preserved
+-- with the construction state nonzero by invariant. That the
+-- sequence then repeats is determinism applied from the
+-- restored state, not a separate obligation.
+pub reset {𝓁} : needs.reset-needs {𝓁}
+
+reset = record { returns = λ known. grind_qf }
+
+-- `next_attempt` / `remaining` / `exhausted`: the results
+-- are the spec functions by definition. &self, so asking
+-- cannot advance the pointer, consume a draw, or exhaust
+-- anything.
+pub next_attempt {𝓁} : needs.next_attempt-needs {𝓁}
+
+next_attempt = record { returns = λ known. grind_qf }
+
+pub remaining {𝓁} : needs.remaining-needs {𝓁}
+
+remaining = record { returns = λ known. grind_qf }
+
+pub exhausted {𝓁} : needs.exhausted-needs {𝓁}
+
+exhausted = record { returns = λ known. grind_qf }
+
+-- `capped_nominal` / `draw_below`: the loop invariant is
+-- capped_loop above (value is the nominal so far, below the
+-- cap, remaining attempts to apply); draw_below is
+-- draw_value and rng_step unfolded, with rng_step_nonzero
+-- preserving the invariant the caller relies on.
+pub capped_nominal {𝓁} : needs.capped_nominal-needs {𝓁}
+
+capped_nominal = record { returns = λ known. grind_qf }
+
+pub draw_below {𝓁} : needs.draw_below-needs {𝓁}
+
+draw_below = record { returns = λ known. grind_qf }

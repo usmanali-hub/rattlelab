@@ -1,0 +1,306 @@
+// backoff-scheduler: deterministic exponential backoff with
+// jitter for retries, where a delay past the cap, a retry
+// past the attempt limit, or a jitter sequence that does not
+// advance is a contract violation, not a thundering herd to
+// find in production.
+//
+// The contract, in plain English:
+// - Nominal growth and cap: nominal_delay(a) is exactly
+//   min(cap, base * multiplier^a) for every a >= 0, is
+//   non-decreasing in a, and lies in [0, cap]. The cap is
+//   never exceeded, even at huge attempt numbers: the
+//   computation stops at the cap instead of forming
+//   multiplier^a, so attempt 10,000 returns the cap (or the
+//   base, when multiplier is 1) without overflow or hang.
+// - Bounds: every delay schedule() returns lies in [0, cap].
+// - Exhaustion: schedule(attempt) with attempt >=
+//   max_attempts returns None and changes nothing --
+//   next-attempt counter, draw counter, and generator state
+//   included.
+// - Jitter ranges: mode none returns the nominal delay
+//   exactly and draws nothing. Mode full returns a value in
+//   [0, nominal]; mode equal returns a value in
+//   [nominal / 2, nominal] (integer division). Each
+//   successful jittered schedule draws exactly once from the
+//   seeded generator.
+// - Determinism: the same configuration, the same initial
+//   generator state, and the same sequence of schedule()
+//   calls give the same delays, every time. No wall clock
+//   and no global random state is read; the only randomness
+//   is the seeded generator carried in the model, advanced
+//   exactly as the jitter clause states.
+// - Reset: reset() returns the next-attempt counter and the
+//   draw counter to 0 and restores the generator to its
+//   construction state, so the sequence after a reset
+//   repeats the sequence from construction, given the same
+//   schedule() calls.
+// - Accounting and queries: next_attempt() is one past the
+//   last successfully scheduled attempt (0 before any, and
+//   after reset); remaining() is max(0, max_attempts -
+//   next_attempt()); exhausted() is next_attempt() >=
+//   max_attempts. Queries mutate nothing and draw nothing.
+//
+// Representation: the fixed configuration (base delay,
+// multiplier, cap, max attempts, jitter mode), the
+// next-attempt and draw counters, and the seeded generator
+// state with its construction value kept for reset. Delays
+// are integers in the caller's ticks; this program never
+// sleeps and reads no clock. Contracts talk about the
+// scheduler through specs.model -- the (next_attempt, draws,
+// rng_state) tuple -- and the after_schedule / after_reset
+// spec functions, never about field layout. The ghost
+// invariant (stated in specs/ as `well_formed`) is: a valid
+// configuration, jitter mode one of the three codes, and a
+// nonzero generator state. It discharges the arithmetic
+// below, which is what makes #[total] honest:
+// - no overflow forming the nominal delay (the capped
+//   multiplication stops before passing the cap, and the
+//   requires clauses state the configuration bounds);
+// - no overflow in attempt + 1 or the draw counter on a
+//   landed schedule (schedule requires headroom).
+//
+// Contract style follows the Rattle guide: specs/
+// vocabulary, self.old/self.new, #[total] for no-panic +
+// termination.
+// https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md
+//
+// Status: written and reviewed against the guide. Machine-
+// checking needs the 32 GiB Rattle build; pending hardware.
+// The same contracts run today in
+// ../../demos/backoff_scheduler.py under contractcheck
+// (runtime checking, not proof). One honest difference: the
+// Python demo draws from the caller's injected
+// random.Random, while this program carries an explicit
+// seeded PRNG state (xorshift64*) in its model; the contract
+// shape -- bounds, jitter ranges, exhaustion, determinism
+// from the same initial state, reset restoring that state --
+// is the same in both, but the exact jitter values differ
+// between the two implementations.
+
+#[derive(Drop)]
+pub struct BackoffScheduler {
+    base_delay: u64,
+    multiplier: u64,
+    max_delay: u64,
+    max_attempts: u64,
+    // Jitter mode code: 0 none, 1 full, 2 equal.
+    jitter: u64,
+    next_attempt: u64,
+    draws: u64,
+    // Seeded generator state (xorshift64*, never zero), and
+    // the construction state reset() restores. Determinism is
+    // from this state; there is no other randomness.
+    rng_state: u64,
+    initial_rng_state: u64,
+}
+
+impl BackoffScheduler {
+    // A new scheduler: counters at 0, generator at the seed.
+    // The seed must be nonzero -- zero is a fixed point of
+    // xorshift and would draw the same value forever.
+    #[total]
+    pub fn new(
+        base_delay: u64,
+        multiplier: u64,
+        max_delay: u64,
+        max_attempts: u64,
+        jitter: u64,
+        seed: u64,
+    ) -> BackoffScheduler
+        requires {
+            0 < base_delay × 0 < multiplier
+            × 0 < max_delay
+            × max_delay < 18446744073709551615
+            × 0 < max_attempts
+            × jitter ≤ 2 × 0 < seed
+        }
+        ensures {
+            specs.model result ≡ (0, 0, seed)
+            × specs.well_formed result
+        }
+    {
+        BackoffScheduler {
+            base_delay,
+            multiplier,
+            max_delay,
+            max_attempts,
+            jitter,
+            next_attempt: 0,
+            draws: 0,
+            rng_state: seed,
+            initial_rng_state: seed,
+        }
+    }
+
+    // The delay before retry `attempt` (0-based), or None --
+    // changing nothing, generator state included -- when the
+    // attempt is at or beyond max_attempts. Jitter, when
+    // configured, is drawn once from the seeded generator, in
+    // call order, from within the capped nominal.
+    #[total]
+    pub fn schedule(&mut self, attempt: u64) -> Option<u64>
+        requires {
+            attempt < 18446744073709551615
+            × specs.draws self.old
+                < 18446744073709551615
+        }
+        ensures {
+            result ≡ specs.delay_on_schedule self.old attempt
+            × specs.model self.new
+                ≡ specs.after_schedule self.old attempt
+            × specs.well_formed self.new
+        }
+    {
+        if attempt >= self.max_attempts {
+            // Exhausted: return before any mutation.
+            return None;
+        }
+        let nominal = self.capped_nominal(attempt);
+        let delay = if self.jitter == 0 {
+            nominal
+        } else if self.jitter == 1 {
+            // Full jitter: uniform in [0, nominal].
+            self.draw_below(nominal + 1)
+        } else {
+            // Equal jitter: uniform in [nominal / 2, nominal].
+            let half = nominal / 2;
+            half + self.draw_below(nominal - half + 1)
+        };
+        if self.jitter != 0 {
+            self.draws += 1;
+        }
+        self.next_attempt = attempt + 1;
+        Some(delay)
+    }
+
+    // The capped nominal delay for `attempt` before jitter.
+    // Pure: draws nothing, changes nothing, and is defined for
+    // every attempt, exhausted or not.
+    #[total]
+    pub fn nominal_delay(&self, attempt: u64) -> u64
+        ensures {
+            result ≡ specs.nominal_of
+                self.now.base_delay self.now.multiplier
+                self.now.max_delay attempt
+            × result ≤ self.now.max_delay
+        }
+    {
+        self.capped_nominal(attempt)
+    }
+
+    // Back to attempt 0: counters zeroed and the generator
+    // restored to its construction state, so the same
+    // schedule() calls repeat the same delays.
+    #[total]
+    pub fn reset(&mut self)
+        ensures {
+            specs.model self.new ≡ specs.after_reset self.old
+            × specs.well_formed self.new
+        }
+    {
+        self.rng_state = self.initial_rng_state;
+        self.next_attempt = 0;
+        self.draws = 0;
+    }
+
+    // One past the last successfully scheduled attempt; 0
+    // before any schedule and after reset. Pure.
+    #[total]
+    pub fn next_attempt(&self) -> u64
+        ensures {
+            result ≡ specs.next_attempt self.now
+        }
+    {
+        self.next_attempt
+    }
+
+    // Attempts left in sequential use. Pure.
+    #[total]
+    pub fn remaining(&self) -> u64
+        ensures {
+            result ≡ specs.remaining_of self.now
+        }
+    {
+        if self.next_attempt >= self.max_attempts {
+            0
+        } else {
+            self.max_attempts - self.next_attempt
+        }
+    }
+
+    // Whether sequential use has reached max_attempts. Pure.
+    // (schedule() refuses by the presented attempt; this
+    // reports the sequential pointer.)
+    #[total]
+    pub fn exhausted(&self) -> bool
+        ensures {
+            result ≡ specs.exhausted_of self.now
+        }
+    {
+        self.next_attempt >= self.max_attempts
+    }
+
+    // min(cap, base * multiplier^attempt), computed by
+    // multiplying with an early stop at the cap. With
+    // multiplier >= 2 the value at least doubles each step,
+    // so the loop runs at most 64 times however large the
+    // attempt; multiplier 1 and base at or above the cap are
+    // settled before the loop. Attempt 10,000 neither forms
+    // multiplier^10000 nor hangs, and no multiplication
+    // passes the cap, so nothing overflows.
+    #[total]
+    fn capped_nominal(&self, attempt: u64) -> u64
+        ensures {
+            result ≡ specs.nominal_of
+                self.now.base_delay self.now.multiplier
+                self.now.max_delay attempt
+        }
+    {
+        if self.base_delay >= self.max_delay {
+            return self.max_delay;
+        }
+        if self.multiplier == 1 {
+            return self.base_delay;
+        }
+        let mut value = self.base_delay;
+        let mut remaining = attempt;
+        while remaining > 0 {
+            if value > self.max_delay / self.multiplier {
+                // One more multiplication passes the cap, and
+                // every later attempt is capped too.
+                return self.max_delay;
+            }
+            value *= self.multiplier;
+            remaining -= 1;
+        }
+        value
+    }
+
+    // One draw from the seeded generator: a value below
+    // `bound`, with the state advanced exactly once by the
+    // xorshift64* step stated in specs/. The state arithmetic
+    // wraps modulo 2^64 by definition of the generator; the
+    // spec states the step over naturals with that modulus,
+    // so the wrapping is the contract, not an overflow the
+    // proof must rule out. Modulo reduction of the output
+    // word carries the usual small bias when bound does not
+    // divide 2^64 -- named in the README's failure modes.
+    #[total]
+    fn draw_below(&mut self, bound: u64) -> u64
+        requires {
+            0 < bound
+        }
+        ensures {
+            result ≡ specs.draw_value
+                (specs.rng_state self.old) bound
+            × result < bound
+            × specs.rng_state self.new
+                ≡ specs.rng_step (specs.rng_state self.old)
+        }
+    {
+        self.rng_state = specs.rng_step(self.rng_state);
+        // xorshift64* output word, reduced below bound.
+        let word = self.rng_state.wrapping_mul(2685821657736338717);
+        word % bound
+    }
+}

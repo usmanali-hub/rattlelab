@@ -1,0 +1,173 @@
+-- Contract vocabulary for backoff-scheduler, following the
+-- guide's specs/Lib.antt pattern. Contracts see mathematical
+-- values: the scheduler is its model tuple (next_attempt,
+-- draws, rng_state), the configuration is fixed at
+-- construction, and the nominal delay is the mathematical
+-- min(cap, base * multiplier^attempt) -- stated by the
+-- recurrence below so no clause ever forms the power.
+-- Reviewing `delay_on_schedule` and `after_schedule` is
+-- reviewing the contract: if the exhausted arm of
+-- `after_schedule` were not the identity, every ensures
+-- clause would prove a scheduler that consumes randomness
+-- while refusing; if `jitter_low`/`jitter_high` did not
+-- bound the draw inside the capped nominal, every clause
+-- would prove a scheduler whose jitter can pass the cap.
+-- The cap, exhaustion, and determinism discipline lives in
+-- these definitions.
+
+from Prim.Native.Nat use ℕ
+
+abbrev pub next_attempt : BackoffScheduler → ℕ
+
+next_attempt scheduler = scheduler.next_attempt
+
+abbrev pub draws : BackoffScheduler → ℕ
+
+draws scheduler = scheduler.draws
+
+abbrev pub rng_state : BackoffScheduler → ℕ
+
+rng_state scheduler = scheduler.rng_state
+
+-- The model: everything about the scheduler that can change.
+-- The generator state is part of the model, not decoration:
+-- it is what makes "deterministic from the same initial
+-- state", "exactly one draw per jittered schedule", and
+-- "reset restores the construction state" clauses instead of
+-- comments.
+abbrev pub model : BackoffScheduler → (ℕ × ℕ × ℕ)
+
+model scheduler =
+    ( scheduler.next_attempt
+    , scheduler.draws
+    , scheduler.rng_state )
+
+-- The nominal delay, by recurrence on the attempt:
+-- nominal(0) is the base capped, and each later attempt
+-- multiplies the previous nominal by the multiplier and caps
+-- again. This equals min(cap, base * multiplier^attempt):
+-- while the nominal is below the cap it is the exact power,
+-- and once it reaches the cap it stays there. Stating it
+-- this way means attempt 10,000 is a statement about the
+-- cap, never about forming multiplier^10000.
+abbrev pub nominal_of : ℕ → ℕ → ℕ → ℕ → ℕ
+
+nominal_of base multiplier cap 0 = min cap base
+
+nominal_of base multiplier cap (attempt + 1) =
+    min cap (nominal_of base multiplier cap attempt * multiplier)
+
+-- The jitter range for a nominal delay, by mode code
+-- (0 none, 1 full, 2 equal): none is the nominal exactly,
+-- full is [0, nominal], equal is [nominal / 2, nominal]
+-- with integer division. Both jittered ranges sit inside
+-- the capped nominal, so no jittered delay passes the cap.
+abbrev pub jitter_low : ℕ → ℕ → ℕ
+
+jitter_low jitter nominal =
+    if jitter ≡ 2 then nominal / 2 else
+    if jitter ≡ 1 then 0 else nominal
+
+abbrev pub jitter_high : ℕ → ℕ → ℕ
+
+jitter_high jitter nominal = nominal
+
+-- One step of the seeded generator (xorshift64), over
+-- naturals with the modulus stated: the state arithmetic
+-- wraps modulo 2^64 by definition of the generator.
+abbrev pub rng_step : ℕ → ℕ
+
+rng_step state =
+    let x1 = (state ⊕ (state >> 12)) mod 18446744073709551616 in
+    let x2 = (x1 ⊕ (x1 << 25)) mod 18446744073709551616 in
+    (x2 ⊕ (x2 >> 27)) mod 18446744073709551616
+
+-- The value one draw returns below a bound: the stepped
+-- state's xorshift64* output word, reduced modulo the
+-- bound. Determinism is this function being a function: same
+-- state, same bound, same value, and the state afterwards is
+-- rng_step of the state before -- exactly one advance.
+abbrev pub draw_value : ℕ → ℕ → ℕ
+
+draw_value state bound =
+    ((rng_step state * 2685821657736338717)
+        mod 18446744073709551616) mod bound
+
+-- What schedule returns: None exactly when the presented
+-- attempt is at or beyond the max; otherwise the nominal
+-- (mode none) or one draw mapped into the mode's range --
+-- full draws below nominal + 1, equal draws below
+-- nominal - nominal / 2 + 1 and adds the half back.
+abbrev pub delay_on_schedule :
+    BackoffScheduler → ℕ → Option ℕ
+
+delay_on_schedule scheduler attempt =
+    if attempt ≥ scheduler.max_attempts then None else
+    let nominal = nominal_of scheduler.base_delay
+        scheduler.multiplier scheduler.max_delay attempt in
+    if scheduler.jitter ≡ 0 then Some nominal else
+    if scheduler.jitter ≡ 1 then
+        Some (draw_value scheduler.rng_state (nominal + 1))
+    else
+        Some (nominal / 2 + draw_value scheduler.rng_state
+            (nominal - nominal / 2 + 1))
+
+-- What schedule does to the model: exhausted is the
+-- identity, generator state included; a landed schedule sets
+-- the next-attempt pointer one past the presented attempt,
+-- counts one draw exactly when jitter is configured, and
+-- advances the generator exactly once in that case and not
+-- at all otherwise. A scheduler that reseeds before drawing,
+-- draws twice, or draws while refusing fails this equation
+-- even when its returned value lands in range.
+abbrev pub after_schedule :
+    BackoffScheduler → ℕ → (ℕ × ℕ × ℕ)
+
+after_schedule scheduler attempt =
+    if attempt ≥ scheduler.max_attempts then model scheduler
+    else if scheduler.jitter ≡ 0 then
+        (attempt + 1, scheduler.draws, scheduler.rng_state)
+    else
+        ( attempt + 1
+        , scheduler.draws + 1
+        , rng_step scheduler.rng_state )
+
+-- What reset does to the model: counters to 0 and the
+-- generator back to its construction state, so the sequence
+-- after reset repeats the sequence from construction.
+abbrev pub after_reset : BackoffScheduler → (ℕ × ℕ × ℕ)
+
+after_reset scheduler = (0, 0, scheduler.initial_rng_state)
+
+abbrev pub remaining_of : BackoffScheduler → ℕ
+
+remaining_of scheduler =
+    if scheduler.next_attempt ≥ scheduler.max_attempts
+    then 0
+    else scheduler.max_attempts - scheduler.next_attempt
+
+abbrev pub exhausted_of : BackoffScheduler → Bool
+
+exhausted_of scheduler =
+    scheduler.next_attempt ≥ scheduler.max_attempts
+
+-- The ghost invariant every BackoffScheduler carries: a
+-- valid configuration (every bound at least 1, so the
+-- nominal recurrence and the draw bound are meaningful), a
+-- jitter mode that is one of the three codes, and a nonzero
+-- generator state (zero is a fixed point of xorshift and
+-- would draw the same value forever; rng_step of a nonzero
+-- state is nonzero, so landed schedules preserve this).
+-- Reviewing this definition is part of reviewing the
+-- contract: without the configuration bounds, "never above
+-- the cap" and "exhausted at the max" have no fixed meaning.
+abbrev pub well_formed : BackoffScheduler → Prop
+
+well_formed scheduler =
+    0 < scheduler.base_delay
+    × 0 < scheduler.multiplier
+    × 0 < scheduler.max_delay
+    × 0 < scheduler.max_attempts
+    × scheduler.jitter ≤ 2
+    × 0 < scheduler.rng_state
+    × 0 < scheduler.initial_rng_state
