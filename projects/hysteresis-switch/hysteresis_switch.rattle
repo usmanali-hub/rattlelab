@@ -1,0 +1,231 @@
+// hysteresis-switch: a threshold switch with separate on
+// and off thresholds (a Schmitt trigger) for alerting and
+// control, where an alert that flaps on every sample near
+// one threshold is a contract violation, not noise to
+// filter downstream.
+//
+// The contract, in plain English:
+// - Valid band: construction requires on_threshold >
+//   off_threshold; equal or swapped thresholds are rejected,
+//   never silently repaired. band_width() is on_threshold -
+//   off_threshold, at least 1, and the thresholds never
+//   change after construction.
+// - Outer crossings decide: update(value) with value >=
+//   on_threshold returns true, and with value <=
+//   off_threshold returns false, whatever the prior state
+//   was. The boundary values themselves cross.
+// - No flapping inside the band: update(value) with
+//   off_threshold < value < on_threshold returns the prior
+//   state unchanged. A signal oscillating anywhere inside
+//   the band causes zero transitions, from either starting
+//   state, for as long as it stays inside.
+// - Transitions only on crossings, counted exactly: the
+//   state changes if and only if the switch was off and the
+//   value reached the on threshold, or was on and the value
+//   fell to the off threshold. Each update counts exactly
+//   one sample; the transition count rises by exactly one
+//   on a change and not at all otherwise, so transitions
+//   never exceed samples, transitions alternate direction,
+//   and repeating the same value never re-transitions.
+// - History only through state, and monotonic crossings:
+//   the output of update is a function of the prior state,
+//   the value, and the fixed thresholds alone. A
+//   non-decreasing input sequence makes at most one
+//   on-transition and no off-transition after it, so a
+//   monotone sweep from at or below the off threshold to at
+//   or above the on threshold ends on with exactly one
+//   on-transition; non-increasing sequences are symmetric.
+// - Initial state and reset: a new switch is in its initial
+//   state with zero samples and zero transitions, before
+//   any value is seen. reset() restores the initial state
+//   and zeroes both counters, thresholds untouched, so
+//   replaying the same input sequence after a reset repeats
+//   the same outputs.
+// - Queries and classification: is_on() is the current
+//   state, counts() is (samples, transitions), and
+//   classify(value) is Some(true) at or above the on
+//   threshold, Some(false) at or below the off threshold,
+//   and None strictly inside the band. Queries mutate
+//   nothing.
+//
+// Representation: the fixed thresholds and initial state,
+// the current state, and the sample and transition
+// counters. Values and thresholds are integers in the
+// caller's units; scaling a float sensor is the caller's
+// job. Contracts talk about the switch through specs.model
+// -- the (on, samples, transitions) tuple -- and the
+// next_state / after_update / after_reset spec functions,
+// never about field layout. The ghost invariant (stated in
+// specs/ as `well_formed`) is: off_threshold < on_threshold,
+// both thresholds bounded so the band width fits an i64,
+// and transitions <= samples. It discharges the arithmetic
+// below, which is what makes #[total] honest:
+// - no overflow forming the band width (the threshold
+//   bounds in `new`);
+// - no overflow in the sample and transition counters
+//   (update requires sample headroom, and transitions never
+//   pass samples).
+//
+// Contract style follows the Rattle guide: specs/
+// vocabulary, self.old/self.new, #[total] for no-panic +
+// termination.
+// https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md
+//
+// Status: written and reviewed against the guide. Machine-
+// checking needs the 32 GiB Rattle build; pending hardware.
+// The same contracts run today in
+// ../../demos/hysteresis_switch.py under contractcheck
+// (runtime checking, not proof). One honest difference:
+// Python integers are unbounded, so the demo accepts
+// thresholds and values of any magnitude, while this
+// program carries i64 thresholds and values and requires
+// the thresholds bounded so the band width fits an i64; the
+// contract shape is the same in both.
+
+#[derive(Drop)]
+pub struct HysteresisSwitch {
+    on_threshold: i64,
+    off_threshold: i64,
+    // The defined state before any sample, and the state
+    // reset() restores. An in-band first sample answers
+    // with this, never with a guess.
+    initial: bool,
+    on: bool,
+    samples: u64,
+    transitions: u64,
+}
+
+impl HysteresisSwitch {
+    // A new switch in its initial state, counters at 0. The
+    // band must be real -- on strictly above off -- and the
+    // thresholds bounded so on - off fits an i64.
+    #[total]
+    pub fn new(
+        on_threshold: i64,
+        off_threshold: i64,
+        initial: bool,
+    ) -> HysteresisSwitch
+        requires {
+            off_threshold < on_threshold
+            × -4611686018427387904 ≤ off_threshold
+            × on_threshold ≤ 4611686018427387903
+        }
+        ensures {
+            specs.model result ≡ (initial, 0, 0)
+            × specs.well_formed result
+        }
+    {
+        HysteresisSwitch {
+            on_threshold,
+            off_threshold,
+            initial,
+            on: initial,
+            samples: 0,
+            transitions: 0,
+        }
+    }
+
+    // Feed one sample; return the state after it. At or
+    // above the on threshold the switch is on, at or below
+    // the off threshold it is off, and strictly inside the
+    // band the prior state stands -- that standing is the
+    // hysteresis, and it is the middle arm below.
+    #[total]
+    pub fn update(&mut self, value: i64) -> bool
+        requires {
+            specs.samples self.old
+                < 18446744073709551615
+        }
+        ensures {
+            result ≡ specs.next_state self.old value
+            × specs.model self.new
+                ≡ specs.after_update self.old value
+            × specs.well_formed self.new
+        }
+    {
+        let decided = if value >= self.on_threshold {
+            true
+        } else if value <= self.off_threshold {
+            false
+        } else {
+            self.on
+        };
+        if decided != self.on {
+            self.transitions += 1;
+        }
+        self.on = decided;
+        self.samples += 1;
+        self.on
+    }
+
+    // The region a value falls in, without feeding it:
+    // Some(true) at or above the on threshold, Some(false)
+    // at or below the off threshold, None strictly inside
+    // the band. Pure: classifying the off region does not
+    // turn the switch off.
+    #[total]
+    pub fn classify(&self, value: i64) -> Option<bool>
+        ensures {
+            result ≡ specs.classify_value self.now value
+        }
+    {
+        if value >= self.on_threshold {
+            Some(true)
+        } else if value <= self.off_threshold {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    // Back to the defined initial state, counters zeroed,
+    // thresholds untouched: replaying the same input
+    // sequence repeats the same outputs.
+    #[total]
+    pub fn reset(&mut self)
+        ensures {
+            specs.model self.new ≡ specs.after_reset self.old
+            × specs.well_formed self.new
+        }
+    {
+        self.on = self.initial;
+        self.samples = 0;
+        self.transitions = 0;
+    }
+
+    // The current state. Pure.
+    #[total]
+    pub fn is_on(&self) -> bool
+        ensures {
+            result ≡ specs.state self.now
+        }
+    {
+        self.on
+    }
+
+    // (samples, transitions) since construction or the last
+    // reset. Pure.
+    #[total]
+    pub fn counts(&self) -> (u64, u64)
+        ensures {
+            result ≡ (specs.samples self.now,
+                      specs.transitions self.now)
+        }
+    {
+        (self.samples, self.transitions)
+    }
+
+    // on_threshold - off_threshold, at least 1: the width
+    // of the no-flap band. Pure. The subtraction cannot
+    // overflow: `new` bounds the thresholds, and well_formed
+    // carries the bounds.
+    #[total]
+    pub fn band_width(&self) -> i64
+        ensures {
+            result ≡ specs.band_width_of self.now
+            × 1 ≤ result
+        }
+    {
+        self.on_threshold - self.off_threshold
+    }
+}

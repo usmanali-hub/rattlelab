@@ -1,0 +1,120 @@
+-- Contract vocabulary for hysteresis-switch, following the
+-- guide's specs/Lib.antt pattern. Contracts see mathematical
+-- values: the switch is its model tuple (on, samples,
+-- transitions), the thresholds and initial state are fixed
+-- at construction, and the state after one sample is the
+-- three-region function below. Reviewing `next_state` is
+-- reviewing the contract: if its middle arm were not the
+-- prior state, every ensures clause would prove a switch
+-- that decides inside the band -- a single-threshold switch
+-- with extra steps -- and if the outer arms consulted the
+-- thresholds swapped, every clause would prove a switch
+-- that turns on inside the band. The no-flap discipline
+-- lives in these definitions.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.Int use ℤ
+
+abbrev pub state : HysteresisSwitch → Bool
+
+state switch = switch.on
+
+abbrev pub samples : HysteresisSwitch → ℕ
+
+samples switch = switch.samples
+
+abbrev pub transitions : HysteresisSwitch → ℕ
+
+transitions switch = switch.transitions
+
+-- The model: everything about the switch that can change.
+-- The state is the whole memory of the input history --
+-- clause 5, history only through state, is the statement
+-- that after_update below is a function of this tuple, the
+-- fixed thresholds, and the value, and of nothing else.
+abbrev pub model : HysteresisSwitch → (Bool × ℕ × ℕ)
+
+model switch =
+    ( switch.on
+    , switch.samples
+    , switch.transitions )
+
+-- The state after one sample, by region: at or above the
+-- on threshold decides on, at or below the off threshold
+-- decides off, strictly inside the band keeps the prior
+-- state. The boundary values belong to the outer arms --
+-- reaching the on threshold crosses, falling to the off
+-- threshold crosses -- and the middle arm is the identity
+-- on the state, which is the entire no-flapping clause:
+-- any sequence of in-band values composes the identity
+-- with itself.
+abbrev pub next_state : HysteresisSwitch → ℤ → Bool
+
+next_state switch value =
+    if value ≥ switch.on_threshold then true else
+    if value ≤ switch.off_threshold then false else
+    switch.on
+
+-- The region a value falls in, without feeding it: the
+-- outer arms of next_state as Some, the band as None. A
+-- value classifies None exactly when update would hold
+-- the state, from either prior state.
+abbrev pub classify_value :
+    HysteresisSwitch → ℤ → Option Bool
+
+classify_value switch value =
+    if value ≥ switch.on_threshold then Some true else
+    if value ≤ switch.off_threshold then Some false else
+    None
+
+-- What update does to the model: the decided state,
+-- exactly one more sample, and exactly one more transition
+-- if and only if the decided state differs from the prior
+-- state. A switch that flaps inside the band, decides by
+-- a single midpoint threshold, or swaps the thresholds
+-- fails this equation on the first in-band sample where
+-- its decision differs from the prior state, even when its
+-- counters are honest; a switch that counts a transition
+-- without changing state, or changes state without
+-- counting, fails it on every crossing.
+abbrev pub after_update :
+    HysteresisSwitch → ℤ → (Bool × ℕ × ℕ)
+
+after_update switch value =
+    let decided = next_state switch value in
+    ( decided
+    , switch.samples + 1
+    , switch.transitions
+        + (if decided ≡ switch.on then 0 else 1) )
+
+-- What reset does to the model: the defined initial state
+-- and zeroed counters, so the same input sequence replays
+-- the same outputs from the restored state.
+abbrev pub after_reset : HysteresisSwitch → (Bool × ℕ × ℕ)
+
+after_reset switch = (switch.initial, 0, 0)
+
+-- The width of the no-flap band, over the integers. At
+-- least 1 exactly when the band is valid; the Rattle
+-- program's threshold bounds keep this inside an i64.
+abbrev pub band_width_of : HysteresisSwitch → ℤ
+
+band_width_of switch =
+    switch.on_threshold - switch.off_threshold
+
+-- The ghost invariant every HysteresisSwitch carries: a
+-- valid band (off strictly below on, so the three regions
+-- of next_state are disjoint and the middle region is
+-- exactly the open interval between them), thresholds
+-- bounded so the band width fits an i64, and transitions
+-- never above samples (no transition without a sample).
+-- Reviewing this definition is part of reviewing the
+-- contract: without off < on, "inside the band" has no
+-- fixed meaning and the outer arms of next_state overlap.
+abbrev pub well_formed : HysteresisSwitch → Prop
+
+well_formed switch =
+    switch.off_threshold < switch.on_threshold
+    × -4611686018427387904 ≤ switch.off_threshold
+    × switch.on_threshold ≤ 4611686018427387903
+    × switch.transitions ≤ switch.samples

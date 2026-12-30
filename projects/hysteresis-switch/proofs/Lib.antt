@@ -1,0 +1,122 @@
+-- Proof obligations for hysteresis-switch, in the guide's
+-- `needs`-record shape. Sketch of obligations and discharge
+-- routes; not yet machine-checked (see ../README.md,
+-- Status). Every obligation below is listed so the pending
+-- machine check has a checklist; none is claimed discharged
+-- until AnTT accepts it. The lemmas marked "handwritten"
+-- need induction on the input sequence.
+
+from RattleGenerated.Prelude use ThisTarget
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.hysteresis_switch.crate.needs as needs
+
+-- Shared lemmas about the three regions and sequences of
+-- samples. Stated here so they are not smuggled into the
+-- per-function obligations:
+-- - regions_disjoint: with off < on (well_formed), no value
+--   is both at-or-above on and at-or-below off, and the
+--   in-band region off < value < on is exactly the
+--   complement of the two outer regions. This is what
+--   makes the case split in next_state exhaustive and
+--   unambiguous, boundaries included.
+-- - band_identity: next_state on an in-band value is the
+--   prior state, by definition. Composed over a sequence
+--   (handwritten, induction on the sequence): any sequence
+--   of in-band values leaves the state unchanged and adds
+--   zero transitions, from either starting state. This is
+--   the no-flapping clause; a single-threshold switch
+--   cannot state it, because its decision function has no
+--   identity region.
+-- - transition_iff_crossing: the transition counter in
+--   after_update rises exactly when the decided state
+--   differs from the prior state, which by the region split
+--   happens exactly on an on-crossing from off or an
+--   off-crossing from on. Transitions therefore alternate
+--   direction, and repeating one value transitions at most
+--   once: after the first sample the state already equals
+--   what that value decides.
+-- - monotonic_sweep (handwritten, induction on the
+--   sequence): in a non-decreasing input sequence, an
+--   off-transition needs a value at or below off and an
+--   on-transition needs a value at or above on > off, so
+--   every off-transition precedes every on-transition;
+--   between two transitions of the same direction the state
+--   would have to return, needing a transition of the other
+--   direction in between. Hence at most one transition of
+--   each direction, none off after one on, at most one in
+--   all from an off start, and a sweep from at or below
+--   off to at or above on ends on with exactly one
+--   on-transition. Non-increasing sequences are symmetric.
+-- - determinism: after_update is a function of the model,
+--   the fixed thresholds, and the value alone, so equal
+--   starting models fed equal sequences stay equal
+--   (handwritten, induction on the sequence). History
+--   reaches the output only through the state component of
+--   the model; there is no other state to consult.
+
+-- `new`: the model is the constructor tuple by definition,
+-- and well_formed is the requires clauses restated, with
+-- transitions 0 ≤ samples 0. Equal or swapped thresholds
+-- never reach here: off < on is a requires clause the
+-- caller must discharge, not a case the constructor
+-- repairs.
+pub new {𝓁} : needs.new-needs {𝓁}
+
+new = record { returns = λ known. grind_qf }
+
+-- `update`: a case split on the value's region, arm for arm
+-- with specs.next_state and specs.after_update.
+-- - At or above on: decided is true; the transition counter
+--   rises exactly when the prior state was off.
+-- - At or below off: decided is false, symmetric.
+-- - Strictly inside the band: decided is the prior state
+--   (band_identity), so the transition counter does not
+--   move; only the sample counter does.
+-- well_formed is preserved: thresholds and initial are
+-- untouched, and transitions ≤ samples is preserved because
+-- samples always rises by one and transitions by at most
+-- one. The requires clause is the no-overflow obligation
+-- on the sample counter; the transition counter needs none
+-- of its own, since transitions ≤ samples before the call
+-- and the sample headroom bounds both after it.
+pub update {𝓁} : needs.update-needs {𝓁}
+
+update = record { returns = λ known. elim known.match-region.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+
+-- `classify`: the region split unfolded. &self, so no frame
+-- obligation -- asking the region cannot decide the switch.
+-- classify_value is None exactly on the band_identity arm.
+pub classify {𝓁} : needs.classify-needs {𝓁}
+
+classify = record { returns = λ known. grind_qf }
+
+-- `reset`: the model equation is after_reset unfolded; the
+-- thresholds and initial state are untouched, so
+-- well_formed is preserved with counters at 0. That the
+-- sequence then replays is determinism applied from the
+-- restored model, not a separate obligation.
+pub reset {𝓁} : needs.reset-needs {𝓁}
+
+reset = record { returns = λ known. grind_qf }
+
+-- `is_on` / `counts`: the results are the spec functions by
+-- definition. &self, so asking cannot sample, transition,
+-- or reset anything.
+pub is_on {𝓁} : needs.is_on-needs {𝓁}
+
+is_on = record { returns = λ known. grind_qf }
+
+pub counts {𝓁} : needs.counts-needs {𝓁}
+
+counts = record { returns = λ known. grind_qf }
+
+-- `band_width`: band_width_of unfolded, with 1 ≤ result
+-- from off < on in well_formed. The subtraction cannot
+-- overflow: the threshold bounds in well_formed keep
+-- on - off inside an i64, stated there rather than assumed
+-- away here.
+pub band_width {𝓁} : needs.band_width-needs {𝓁}
+
+band_width = record { returns = λ known. grind_qf }
