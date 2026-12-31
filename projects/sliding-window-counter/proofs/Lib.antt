@@ -1,0 +1,139 @@
+-- Proof obligations for sliding-window-counter, in the
+-- guide's `needs`-record shape. Sketch of obligations and
+-- discharge routes; not yet machine-checked (see ../README.md,
+-- Status). Every obligation below is listed so the pending
+-- machine check has a checklist; none is claimed discharged
+-- until AnTT accepts it. The lemmas marked "handwritten"
+-- need induction on the stored list.
+
+from RattleGenerated.Prelude use ThisTarget
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.sliding_window_counter.crate.needs as needs
+
+-- Shared lemmas about the window and the stored list. Stated
+-- here so they are not smuggled into the per-function
+-- obligations:
+-- - kept_is_sublist (handwritten, induction on the list):
+--   kept_at returns a sublist of its input, order kept, of
+--   exactly the stamps in (reading - window, reading]. In
+--   particular its length never exceeds the input length,
+--   which is the count bound against the total.
+-- - kept_monotone (handwritten, induction on the list): for
+--   readings r1 ≤ r2, kept_at at r2 is a sublist of kept_at
+--   at r1 applied to the same list, because the interval
+--   (r - window, r] only loses stamps at its left edge as r
+--   grows and every stored stamp is at most the last
+--   observed reading, hence at most r1. This is the
+--   advancing-time clause: the count after a later reading
+--   is at most the count before it.
+-- - expiry_exact: a stamp t is in the window at reading r
+--   exactly when t ≤ r < t + window, by rearranging
+--   r - window < t. At r ≡ t + window the stamp sits on the
+--   excluded left edge; at r ≡ t + window - 1 it still
+--   counts. No induction needed; it is the definition of
+--   in_window_at read from the stamp's side.
+-- - insert_sorted_sorted (handwritten, induction on the
+--   list): inserting a stamp into a sorted list in timestamp
+--   order gives a sorted list whose elements are the old
+--   elements plus the stamp, so a late event changes the
+--   count by exactly one and expires on its own timestamp
+--   regardless of arrival order.
+-- - kept_sorted (handwritten, induction on the list):
+--   pruning a sorted list keeps it sorted, and every kept
+--   stamp is in the window at the new reading by the guard
+--   in kept_at. Together with insert_sorted_sorted this
+--   preserves the sorted and in-window arms of well_formed.
+
+-- `new`: the model is the constructor tuple by definition,
+-- and well_formed is the requires clauses restated, with the
+-- empty list sorted, vacuously in-window, and length 0 at
+-- most total 0. A window below 1 never reaches here: it is a
+-- requires clause the caller must discharge, not a case the
+-- constructor repairs.
+pub new {𝓁} : needs.new-needs {𝓁}
+
+new = record { returns = λ known. grind_qf }
+
+-- `record`: a case split on the reading against the last
+-- observed one.
+-- - Backwards: return None before any mutation; the model
+--   equation is after_record's first arm, and no expired
+--   stamp is resurrected because the stored list is
+--   untouched.
+-- - Forward or equal: kept discharges the prune equation,
+--   the pushed reading is at or after every kept stamp (kept
+--   stamps are at most the old reading, which is at most the
+--   new one), so the list stays sorted and the result length
+--   is the kept length plus one -- the +1 measured at the
+--   new reading. The requires clause is the no-overflow
+--   obligation on the total; the reading bounds keep
+--   reading - window inside an i64.
+pub record {𝓁} : needs.record-needs {𝓁}
+
+record = record { returns = λ known. elim known.match-reading.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+
+-- `record_at`: the backwards arm as in record, then a case
+-- split on the stamp against the window edges.
+-- - Inside, reading - window < stamp ≤ reading: placed
+--   discharges the insert_sorted equation, and
+--   insert_sorted_sorted preserves well_formed; the total
+--   rises by one with the count.
+-- - At or before the left edge, or after the reading:
+--   Some(false) with the pruned model and the total
+--   unchanged. The stamp at exactly reading - window falls
+--   in this arm, which is the excluded-edge clause.
+pub record_at {𝓁} : needs.record_at-needs {𝓁}
+
+record_at = record { returns = λ known. elim known.match-reading.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+
+-- `count`: the backwards arm returns None untouched; the
+-- forward arm is kept's equation plus kept_monotone, which
+-- is the advancing-time clause, and kept_is_sublist for the
+-- bound against the total.
+pub count {𝓁} : needs.count-needs {𝓁}
+
+count = record { returns = λ known. elim known.match-reading.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+
+-- `total_recorded` / `now` / `window_size`: the results are
+-- the spec functions by definition. &self, so asking cannot
+-- record, prune, or re-baseline anything; total_recorded
+-- and window_size take no reading at all.
+pub total_recorded {𝓁} : needs.total_recorded-needs {𝓁}
+
+total_recorded = record { returns = λ known. grind_qf }
+
+pub now {𝓁} : needs.now-needs {𝓁}
+
+now = record { returns = λ known. grind_qf }
+
+pub window_size {𝓁} : needs.window_size-needs {𝓁}
+
+window_size = record { returns = λ known. grind_qf }
+
+-- `reset`: the model equation is after_reset unfolded; the
+-- empty list is sorted and vacuously in-window at any
+-- reading, which is why the re-baseline may go backwards --
+-- there are no stamps for a backwards clock to resurrect.
+-- The window is untouched, so well_formed is preserved from
+-- the reading bounds in the requires clause.
+pub reset {𝓁} : needs.reset-needs {𝓁}
+
+reset = record { returns = λ known. grind_qf }
+
+-- `kept`: induction on the stored list (handwritten): each
+-- stamp is pushed exactly when it lies in
+-- (reading - window, reading], matching kept_at arm for arm,
+-- the left edge excluded by the strict inequality in the
+-- guard.
+pub kept {𝓁} : needs.kept-needs {𝓁}
+
+kept = record { returns = λ known. grind_qf }
+
+-- `placed`: induction on the stored list (handwritten): the
+-- stamp is pushed before the first stored stamp at or after
+-- it, or at the end, matching insert_sorted arm for arm.
+pub placed {𝓁} : needs.placed-needs {𝓁}
+
+placed = record { returns = λ known. grind_qf }

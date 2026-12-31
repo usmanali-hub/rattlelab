@@ -1,0 +1,239 @@
+-- Contract vocabulary for sliding-window-counter, following
+-- the guide's specs/Lib.antt pattern. Contracts see
+-- mathematical values: the counter is its model tuple (last
+-- observed reading, stored timestamps, total recorded), the
+-- window size is fixed at construction, and every operation
+-- is a function of the model, the window, and the clock
+-- reading handed to it. Reviewing `in_window_at` and
+-- `kept_at` is reviewing the contract: if the left inequality
+-- were ≤ where it is <, every ensures clause would prove a
+-- counter whose window spans window + 1 ticks and whose
+-- events live one tick too long; if `kept_at` kept stamps
+-- past the right edge, a future event would count before it
+-- happens. The half-open window discipline lives in these
+-- definitions.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.Int use ℤ
+
+from std.List use length
+
+abbrev pub window : SlidingWindowCounter → ℤ
+
+window counter = counter.window
+
+abbrev pub now : SlidingWindowCounter → ℤ
+
+now counter = counter.now
+
+abbrev pub total_recorded : SlidingWindowCounter → ℕ
+
+total_recorded counter = counter.total
+
+-- The stored timestamps, in non-decreasing order. Between
+-- operations the clock may have moved on; the stored list is
+-- exact at the last observed reading, and the next operation
+-- to observe the clock prunes it to the new reading before
+-- answering.
+abbrev pub events : SlidingWindowCounter → List ℤ
+
+events counter = list_of counter.events
+
+-- A Vec<i64> seen as the mathematical list of its elements.
+abbrev pub list_of : Vec ℤ → List ℤ
+
+list_of v = v
+
+-- The model: everything about the counter that can change.
+-- The accepted-event history reaches the count only through
+-- this tuple; there is no other state to consult.
+abbrev pub model : SlidingWindowCounter → (ℤ × List ℤ × ℕ)
+
+model counter =
+    ( counter.now
+    , list_of counter.events
+    , counter.total )
+
+-- Window membership, in one place: a stamp counts at reading
+-- `reading` exactly when it lies in (reading - window,
+-- reading]. The left edge is excluded -- a stamp at exactly
+-- reading - window has reached t + window and expired -- and
+-- the right edge is included, so an event at the current
+-- tick counts and the window spans exactly `window` ticks.
+abbrev pub in_window_at : ℤ → ℤ → ℤ → Prop
+
+in_window_at window reading stamp =
+    reading - window < stamp × stamp ≤ reading
+
+-- The stored stamps still inside the window at a new
+-- reading, order kept. This is the prune every observing
+-- operation applies first, which is why advancing time can
+-- only shrink the list: kept_at at a later reading is a
+-- sublist of kept_at at an earlier one.
+abbrev pub kept_at : List ℤ → ℤ → ℤ → List ℤ
+
+kept_at [] window reading = []
+
+kept_at (stamp :: rest) window reading =
+    if reading - window < stamp × stamp ≤ reading
+    then stamp :: kept_at rest window reading
+    else kept_at rest window reading
+
+-- A stamp placed in timestamp order. A late event joins the
+-- stored list where its timestamp belongs, so arrival order
+-- never affects the count or the expiry: the list after any
+-- set of accepted stamps is the sorted list of the set.
+abbrev pub insert_sorted : ℤ → List ℤ → List ℤ
+
+insert_sorted stamp [] = [ stamp ]
+
+insert_sorted stamp (head :: rest) =
+    if stamp ≤ head
+    then stamp :: head :: rest
+    else head :: insert_sorted stamp rest
+
+-- Non-decreasing order, pairwise.
+abbrev pub sorted : List ℤ → Prop
+
+sorted [] = True
+
+sorted [ stamp ] = True
+
+sorted (first :: second :: rest) =
+    first ≤ second × sorted (second :: rest)
+
+-- Every stored stamp inside the window at the last observed
+-- reading: nothing expired is stored after an operation, and
+-- nothing from the future is stored ever.
+abbrev pub all_in_window : List ℤ → ℤ → ℤ → Prop
+
+all_in_window [] window reading = True
+
+all_in_window (stamp :: rest) window reading =
+    in_window_at window reading stamp
+    × all_in_window rest window reading
+
+-- What record does to the model at a clock reading. A
+-- reading behind the last observed one is rejected whole --
+-- the model is the old model, so no expired event is
+-- resurrected by turning the clock back. Otherwise expiry is
+-- applied first and the new event joins at the right edge,
+-- so the count rises by exactly one measured at that
+-- reading.
+abbrev pub after_record :
+    SlidingWindowCounter → ℤ → (ℤ × List ℤ × ℕ)
+
+after_record counter reading =
+    if reading < now counter
+    then model counter
+    else
+        ( reading
+        , kept_at (events counter) (window counter) reading
+              ++ [ reading ]
+        , total_recorded counter + 1 )
+
+abbrev pub record_result :
+    SlidingWindowCounter → ℤ → Option ℕ
+
+record_result counter reading =
+    if reading < now counter
+    then None
+    else
+        Some
+            (length
+                (kept_at (events counter) (window counter)
+                    reading)
+                + 1)
+
+-- What record_at does to the model. The reading is observed
+-- first (a backwards reading rejects the whole call); then
+-- the stamp is accepted exactly when it is still inside the
+-- window, reading - window < stamp ≤ reading, and placed in
+-- timestamp order. Already-expired and future stamps change
+-- no event and no total.
+abbrev pub after_record_at :
+    SlidingWindowCounter → ℤ → ℤ → (ℤ × List ℤ × ℕ)
+
+after_record_at counter reading stamp =
+    if reading < now counter
+    then model counter
+    else if reading - window counter < stamp
+            × stamp ≤ reading
+    then
+        ( reading
+        , insert_sorted stamp
+            (kept_at (events counter) (window counter)
+                reading)
+        , total_recorded counter + 1 )
+    else
+        ( reading
+        , kept_at (events counter) (window counter) reading
+        , total_recorded counter )
+
+abbrev pub record_at_result :
+    SlidingWindowCounter → ℤ → ℤ → Option Bool
+
+record_at_result counter reading stamp =
+    if reading < now counter
+    then None
+    else if reading - window counter < stamp
+            × stamp ≤ reading
+    then Some true
+    else Some false
+
+-- What observing the clock does to the model, behind count:
+-- the reading moves forward and the stored list is pruned to
+-- exactly the in-window stamps. Advancing time therefore
+-- never increases the count, and an unchanged reading
+-- changes nothing. A backwards reading rejects the call.
+abbrev pub after_observe :
+    SlidingWindowCounter → ℤ → (ℤ × List ℤ × ℕ)
+
+after_observe counter reading =
+    if reading < now counter
+    then model counter
+    else
+        ( reading
+        , kept_at (events counter) (window counter) reading
+        , total_recorded counter )
+
+abbrev pub count_result :
+    SlidingWindowCounter → ℤ → Option ℕ
+
+count_result counter reading =
+    if reading < now counter
+    then None
+    else
+        Some
+            (length
+                (kept_at (events counter) (window counter)
+                    reading))
+
+-- What reset does to the model: history cleared and the
+-- reading re-baselined, even backwards. With no stamps
+-- stored there is nothing a backwards clock could
+-- resurrect, which is why reset is the one operation that
+-- accepts a backwards reading.
+abbrev pub after_reset : ℤ → (ℤ × List ℤ × ℕ)
+
+after_reset reading = (reading, [], 0)
+
+-- The ghost invariant every SlidingWindowCounter carries: a
+-- window of at least 1, window and reading bounded so
+-- reading - window fits an i64, stored stamps sorted and
+-- exactly inside the window at the last observed reading,
+-- and the stored count never above the total recorded.
+-- Reviewing this definition is part of reviewing the
+-- contract: without the sorted and in-window arms, "the
+-- stored list is the count" has no fixed meaning.
+abbrev pub well_formed : SlidingWindowCounter → Prop
+
+well_formed counter =
+    1 ≤ window counter
+    × window counter ≤ 4611686018427387903
+    × -4611686018427387904 ≤ now counter
+    × now counter ≤ 4611686018427387903
+    × sorted (events counter)
+    × all_in_window (events counter) (window counter)
+        (now counter)
+    × length (events counter) ≤ total_recorded counter

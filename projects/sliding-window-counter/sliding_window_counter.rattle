@@ -1,0 +1,355 @@
+// sliding-window-counter: an exact count of the events in
+// the last N time units -- no buckets, no approximation --
+// where an event counted one tick past its expiry, or
+// resurrected by a backwards clock, is a contract violation,
+// not a rounding choice to tune downstream.
+//
+// The contract, in plain English:
+// - Exact window membership: the window size N is at least
+//   1 and fixed at construction. Time is an injected clock:
+//   each operation that observes time takes the caller's
+//   clock reading, an integer tick. The window at reading
+//   `now` is the half-open interval (now - N, now]: an event
+//   at now itself counts, an event at exactly now - N does
+//   not, and after every operation the stored timestamps are
+//   exactly the accepted events inside the window, in
+//   non-decreasing order.
+// - Recording at the current time: record(reading) accepts
+//   an event at the reading and returns the new count,
+//   exactly one more than the count at that same reading
+//   just before recording (expiry from a clock jump is
+//   applied first; the +1 is measured at the new reading).
+//   The total recorded rises by exactly one too.
+// - Bounds and accounting: 0 <= count <= total_recorded at
+//   all times. The total counts accepted events since
+//   construction or the last reset and nothing else; a
+//   rejected late or future event adds to neither.
+// - Advancing time never adds: a later reading with no new
+//   events never increases the count; the count after the
+//   move is exactly the accepted events in the new window,
+//   the total is unchanged, and an unchanged reading changes
+//   nothing. Expiry is lazy between operations, but every
+//   observing operation prunes before answering, so an
+//   expired event is never counted.
+// - Expiry at exactly t + N: an event at tick t counts at
+//   every reading now with t <= now < t + N and is excluded
+//   at now == t + N, where it sits exactly on the excluded
+//   left edge, and at every reading after. No grace tick, no
+//   early drop.
+// - Late and out-of-order events: record_at(reading, stamp)
+//   accepts exactly when now - N < stamp <= now, returning
+//   Some(true); the stamp is stored in timestamp order, so
+//   arrival order never affects the count or the expiry. A
+//   stamp at or before now - N is already expired and a
+//   stamp after now is in the future; both return
+//   Some(false) and change no event and no total.
+// - Clock backwards, queries, and reset: a reading behind
+//   the last observed reading is rejected -- the operation
+//   returns None and the model is unchanged, so no expired
+//   event can be resurrected by turning the clock back.
+//   total_recorded() and window_size() are pure and take no
+//   reading; now() is the last observed reading. reset
+//   (reading) clears the events and the total and
+//   re-baselines to the reading, even a backwards one --
+//   with the history gone there is nothing to resurrect.
+//
+// Representation: the fixed window, the last observed
+// reading, the stored timestamps as a sorted Vec (exactly
+// the in-window events after every operation, so memory
+// tracks the window, not the history), and the total
+// recorded. Contracts talk about the counter through
+// specs.model -- the (now, stored timestamps, total) tuple
+// -- and the after_record / after_record_at / after_observe
+// spec functions, never about Vec indices. The ghost
+// invariant (stated in specs/ as `well_formed`) is: window
+// at least 1, window and reading bounded so now - N fits an
+// i64, stored stamps sorted and inside the window at the
+// last observed reading, and stored count at most the total.
+// It discharges the arithmetic below, which is what makes
+// #[total] honest:
+// - no overflow forming the left edge now - N (the bounds in
+//   `new` and in each reading's requires clause);
+// - no overflow in the total (record and record_at require
+//   headroom for the increment);
+// - no out-of-range index (the scans stop at the Vec's
+//   length, and the sorted order is an invariant, not a
+//   search assumption).
+//
+// Contract style follows the Rattle guide: specs/
+// vocabulary, self.old/self.new, #[total] for no-panic +
+// termination.
+// https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md
+//
+// Status: written and reviewed against the guide. Machine-
+// checking needs the 32 GiB Rattle build; pending hardware.
+// The same contracts run today in
+// ../../demos/sliding_window_counter.py under contractcheck
+// (runtime checking, not proof). Two honest differences: the
+// Python demo injects the clock as a callable and raises on
+// a backwards or non-integer reading, while here the reading
+// is an argument and a backwards one returns None; and
+// Python integers are unbounded, so the demo accepts ticks
+// and window sizes of any magnitude, while this program
+// carries i64 ticks bounded so now - N cannot overflow. The
+// contract shape -- the half-open window, exact expiry, late
+// events accepted only inside the window, no resurrection --
+// is the same in both.
+
+#[derive(Drop)]
+pub struct SlidingWindowCounter {
+    // The window size N in ticks, at least 1, fixed at
+    // construction. The window at reading `now` is
+    // (now - window, now].
+    window: i64,
+    // The last observed clock reading. A reading behind it
+    // is rejected; reset is the one re-baseline.
+    now: i64,
+    // Accepted timestamps still inside the window at `now`,
+    // in non-decreasing order. Exactly the counted events:
+    // the count is this Vec's length.
+    events: Vec<i64>,
+    // Accepted events since construction or the last reset.
+    // Rejected late and future events never reach it.
+    total: u64,
+}
+
+impl SlidingWindowCounter {
+    // A new counter: window fixed, last observed reading the
+    // start reading, nothing recorded. The window must be
+    // real -- at least 1 -- and window and start bounded so
+    // now - window fits an i64.
+    #[total]
+    pub fn new(
+        window: i64,
+        start: i64,
+    ) -> SlidingWindowCounter
+        requires {
+            1 ≤ window
+            × window ≤ 4611686018427387903
+            × -4611686018427387904 ≤ start
+            × start ≤ 4611686018427387903
+        }
+        ensures {
+            specs.model result ≡ (start, [], 0)
+            × specs.window result ≡ window
+            × specs.well_formed result
+        }
+    {
+        SlidingWindowCounter {
+            window,
+            now: start,
+            events: Vec::new(),
+            total: 0,
+        }
+    }
+
+    // Record one event at the clock reading; return the new
+    // count, exactly one more than the count at that same
+    // reading before recording. None, changing nothing, if
+    // the reading is behind the last observed one: turning
+    // the clock back records nothing and resurrects nothing.
+    #[total]
+    pub fn record(&mut self, reading: i64) -> Option<u64>
+        requires {
+            -4611686018427387904 ≤ reading
+            × reading ≤ 4611686018427387903
+            × specs.total_recorded self.old
+                < 18446744073709551615
+        }
+        ensures {
+            result ≡ specs.record_result self.old reading
+            × specs.model self.new
+                ≡ specs.after_record self.old reading
+            × specs.window self.new ≡ specs.window self.old
+            × specs.well_formed self.new
+        }
+    {
+        if reading < self.now {
+            return None;
+        }
+        self.events = self.kept(reading);
+        self.now = reading;
+        // The reading is at or after every stored stamp, so
+        // pushing keeps the list sorted, and the new event
+        // sits at the included right edge.
+        self.events.push(reading);
+        self.total += 1;
+        Some(self.events.len() as u64)
+    }
+
+    // Record a late or out-of-order event. Some(true) exactly
+    // when the stamp is still inside the window,
+    // reading - window < stamp <= reading, stored in
+    // timestamp order. Some(false), changing no event and no
+    // total, for an already-expired or future stamp. None,
+    // changing nothing at all, for a backwards reading.
+    #[total]
+    pub fn record_at(
+        &mut self,
+        reading: i64,
+        stamp: i64,
+    ) -> Option<bool>
+        requires {
+            -4611686018427387904 ≤ reading
+            × reading ≤ 4611686018427387903
+            × specs.total_recorded self.old
+                < 18446744073709551615
+        }
+        ensures {
+            result
+                ≡ specs.record_at_result self.old reading stamp
+            × specs.model self.new
+                ≡ specs.after_record_at self.old reading stamp
+            × specs.window self.new ≡ specs.window self.old
+            × specs.well_formed self.new
+        }
+    {
+        if reading < self.now {
+            return None;
+        }
+        self.events = self.kept(reading);
+        self.now = reading;
+        if reading - self.window < stamp && stamp <= reading {
+            self.events = self.placed(stamp);
+            self.total += 1;
+            Some(true)
+        } else {
+            Some(false)
+        }
+    }
+
+    // Events inside (reading - window, reading]. Observing
+    // the reading prunes first, so an expired event is never
+    // counted and advancing time never increases the count.
+    // None, changing nothing, for a backwards reading.
+    #[total]
+    pub fn count(&mut self, reading: i64) -> Option<u64>
+        requires {
+            -4611686018427387904 ≤ reading
+            × reading ≤ 4611686018427387903
+        }
+        ensures {
+            result ≡ specs.count_result self.old reading
+            × specs.model self.new
+                ≡ specs.after_observe self.old reading
+            × specs.window self.new ≡ specs.window self.old
+            × specs.well_formed self.new
+        }
+    {
+        if reading < self.now {
+            return None;
+        }
+        self.events = self.kept(reading);
+        self.now = reading;
+        Some(self.events.len() as u64)
+    }
+
+    // Accepted events since construction or the last reset.
+    // Pure: takes no reading, prunes nothing.
+    #[total]
+    pub fn total_recorded(&self) -> u64
+        ensures {
+            result ≡ specs.total_recorded self.now
+        }
+    {
+        self.total
+    }
+
+    // The last observed clock reading. Pure.
+    #[total]
+    pub fn now(&self) -> i64
+        ensures {
+            result ≡ specs.now self.now
+        }
+    {
+        self.now
+    }
+
+    // The fixed window size N. Pure.
+    #[total]
+    pub fn window_size(&self) -> i64
+        ensures {
+            result ≡ specs.window self.now
+            × 1 ≤ result
+        }
+    {
+        self.window
+    }
+
+    // Clear every event and the total, and re-baseline the
+    // last observed reading to `reading`, even a backwards
+    // one: with the history gone there is nothing a backwards
+    // clock could resurrect.
+    #[total]
+    pub fn reset(&mut self, reading: i64)
+        requires {
+            -4611686018427387904 ≤ reading
+            × reading ≤ 4611686018427387903
+        }
+        ensures {
+            specs.model self.new ≡ specs.after_reset reading
+            × specs.window self.new ≡ specs.window self.old
+            × specs.well_formed self.new
+        }
+    {
+        self.now = reading;
+        self.events = Vec::new();
+        self.total = 0;
+    }
+
+    // The stored stamps still inside the window at `reading`,
+    // order kept: the prune every observing operation applies
+    // first. The left edge is excluded -- a stamp at exactly
+    // reading - window has expired -- and the right edge is
+    // included.
+    #[total]
+    fn kept(&self, reading: i64) -> Vec<i64>
+        ensures {
+            result
+                ≡ specs.kept_at (specs.events self.now)
+                    (specs.window self.now) reading
+        }
+    {
+        let mut out: Vec<i64> = Vec::new();
+        let mut i = 0;
+        while i < self.events.len() {
+            let stamp = self.events.at(i);
+            if reading - self.window < stamp
+                && stamp <= reading
+            {
+                out.push(stamp);
+            }
+            i += 1;
+        }
+        out
+    }
+
+    // The stored stamps with `stamp` placed in timestamp
+    // order, so a late event expires on its own timestamp,
+    // not on its arrival.
+    #[total]
+    fn placed(&self, stamp: i64) -> Vec<i64>
+        ensures {
+            result
+                ≡ specs.insert_sorted stamp
+                    (specs.events self.now)
+        }
+    {
+        let mut out: Vec<i64> = Vec::new();
+        let mut done = false;
+        let mut i = 0;
+        while i < self.events.len() {
+            let current = self.events.at(i);
+            if !done && stamp <= current {
+                out.push(stamp);
+                done = true;
+            }
+            out.push(current);
+            i += 1;
+        }
+        if !done {
+            out.push(stamp);
+        }
+        out
+    }
+}
