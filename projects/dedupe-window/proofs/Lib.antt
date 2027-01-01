@@ -1,0 +1,126 @@
+-- Proof obligations for dedupe-window, in the guide's
+-- `needs`-record shape. Sketch of obligations and
+-- discharge routes; not yet machine-checked (see
+-- ../README.md, Status). Every obligation below is listed
+-- so the pending machine check has a checklist; none is
+-- claimed discharged until AnTT accepts it. The lemmas
+-- marked "handwritten" need induction on the held list.
+
+from RattleGenerated.Prelude use ThisTarget
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.dedupe_window.crate.needs as needs
+
+-- Shared lemmas about the held list. Stated here so they
+-- are not smuggled into the per-function obligations:
+-- - member_scan (handwritten, induction on the list):
+--   the scan in `held` returns true exactly when the ID
+--   is in the held list, which is `member` by definition.
+--   This is the duplicate definition: held means
+--   duplicate, not held -- never seen, evicted, or reset
+--   -- means new.
+-- - append_new_distinct (handwritten, induction on the
+--   list): appending an ID that is not a member of a
+--   distinct list gives a distinct list one longer, with
+--   the old order kept and the new ID newest. This is
+--   the not-full arm, and the size rising by exactly one.
+-- - drop_oldest_length: dropping the head of a non-empty
+--   list shortens it by exactly one and keeps the rest
+--   distinct and in order. At a full window the length
+--   is the capacity, at least 1, so a head exists; drop
+--   then append restores the length to the capacity.
+--   This is the eviction arm and the capacity bound.
+-- - eviction_boundary: an ID accepted into the list
+--   leaves it only by being the head at a full-window
+--   append. Each newer distinct ID accepted after it
+--   moves it one position towards the head (duplicates
+--   append nothing and move nothing), so after N - 1
+--   newer distinct IDs it is the head and still held,
+--   and the Nth drops it. Induction on the accepted
+--   sequence over the model equation; this is the
+--   bounded-memory guarantee stated exactly.
+-- - accounting: each arm of after_check increments
+--   exactly one counter, and the accepted arm's length
+--   change (plus one, or drop-then-append for net zero
+--   with evicted plus one) preserves accepted = length +
+--   evicted. No induction; it is the model equation read
+--   arm by arm.
+
+-- `new`: the model is the constructor tuple by
+-- definition, and well_formed is the requires clause
+-- restated, with the empty list distinct, length 0 at
+-- most the capacity, and accepted 0 = 0 + evicted 0. A
+-- capacity below 1 never reaches here: it is a requires
+-- clause the caller must discharge, not a case the
+-- constructor repairs.
+pub new {𝓁} : needs.new-needs {𝓁}
+
+new = record { returns = λ known. grind_qf }
+
+-- `check_and_add`: a case split on membership, then on
+-- fullness.
+-- - Held: return true with the held list untouched -- no
+--   refresh -- and only the duplicate counter moved; the
+--   model equation is after_check's first arm.
+-- - New, not full: append_new_distinct preserves
+--   well_formed and the length rises by one, still at
+--   most the capacity because it was below it.
+-- - New, full: without_oldest discharges the
+--   drop_oldest equation, drop_oldest_length gives the
+--   length back to the capacity after the append, and
+--   the dropped head is the oldest ID by the list order.
+--   The requires clauses are the no-overflow obligations
+--   on the three counters.
+pub check_and_add {𝓁} : needs.check_and_add-needs {𝓁}
+
+check_and_add = record { returns = λ known. elim known.match-held.branch [ inl way ↦ grind_qf | inr way ↦ grind_qf ] }
+
+-- `contains`: member_scan, and &self, so asking cannot
+-- record or refresh anything.
+pub contains {𝓁} : needs.contains-needs {𝓁}
+
+contains = record { returns = λ known. grind_qf }
+
+-- `size` / `capacity` / `snapshot` / `stats`: the
+-- results are the spec functions by definition, with the
+-- size bound and the accounting identity from
+-- well_formed. &self, so asking cannot record, evict, or
+-- reset anything.
+pub size {𝓁} : needs.size-needs {𝓁}
+
+size = record { returns = λ known. grind_qf }
+
+pub capacity {𝓁} : needs.capacity-needs {𝓁}
+
+capacity = record { returns = λ known. grind_qf }
+
+pub snapshot {𝓁} : needs.snapshot-needs {𝓁}
+
+snapshot = record { returns = λ known. grind_qf }
+
+pub stats {𝓁} : needs.stats-needs {𝓁}
+
+stats = record { returns = λ known. grind_qf }
+
+-- `reset`: the model equation is the cleared tuple; the
+-- empty list is distinct and within any capacity of at
+-- least 1, and the counters restart at zero, so
+-- well_formed is preserved with the capacity untouched.
+pub reset {𝓁} : needs.reset-needs {𝓁}
+
+reset = record { returns = λ known. grind_qf }
+
+-- `held`: induction on the held list (handwritten): each
+-- element is compared in order, matching member arm for
+-- arm, and the scan stops at the Vec's length.
+pub held {𝓁} : needs.held-needs {𝓁}
+
+held = record { returns = λ known. grind_qf }
+
+-- `without_oldest`: the elements from index 1 on are
+-- pushed in order, matching drop_oldest; the head at
+-- index 0 is the oldest ID and is the one dropped.
+pub without_oldest {𝓁} : needs.without_oldest-needs {𝓁}
+
+without_oldest = record { returns = λ known. grind_qf }

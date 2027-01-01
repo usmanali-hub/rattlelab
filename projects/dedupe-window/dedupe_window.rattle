@@ -1,0 +1,301 @@
+// dedupe-window: a bounded-memory duplicate detector for
+// message/event IDs. It remembers the last N distinct IDs
+// accepted, in first-acceptance (FIFO) order;
+// check_and_add returns true for an ID already held and
+// false for a new one, recording it. Forgetting an
+// evicted ID is the stated price of bounded memory, not
+// a bug to tune downstream.
+//
+// The contract, in plain English:
+// - Bounded distinct window: the capacity N is at least 1
+//   and fixed at construction. Held IDs are distinct, in
+//   first-acceptance order, oldest first, and size -- the
+//   number of distinct IDs currently held -- never
+//   exceeds the capacity, however many IDs have been
+//   seen.
+// - A new ID is accepted and recorded: check_and_add
+//   returns false exactly when the ID is not currently
+//   held, and records it as the newest held ID. If the
+//   window was not full the size rises by exactly one; a
+//   just-added ID is therefore a duplicate on an
+//   immediate re-check.
+// - A duplicate is reported and changes no position:
+//   check_and_add returns true exactly when the ID is
+//   currently held, and a duplicate check does not
+//   refresh its position -- held IDs, their order, the
+//   size, and the eviction count are unchanged; only the
+//   duplicate counter rises by one. This is FIFO, not
+//   LRU: re-checking a duplicate never extends its life,
+//   so a hot duplicate cannot pin itself in the window
+//   forever.
+// - FIFO eviction, and the honest bounded-memory limit:
+//   a new ID at a full window evicts exactly the oldest
+//   held ID and the size stays at the capacity. An ID is
+//   guaranteed duplicate detection only while it is among
+//   the last N distinct IDs accepted: after N - 1 newer
+//   distinct IDs it is still held (as the oldest), the
+//   Nth newer distinct ID evicts it, and from then on it
+//   may be accepted again as new. Duplicate checks do
+//   not count towards that N, because they insert
+//   nothing.
+// - Accounting: stats is (accepted, duplicates, evicted)
+//   since construction or the last reset. accepted is
+//   size + evicted at all times -- every accepted ID is
+//   either still held or was evicted -- and accepted +
+//   duplicates is exactly the number of check_and_add
+//   calls.
+// - Queries are exact and pure: contains is true exactly
+//   when the ID is currently held, and asking records
+//   nothing and refreshes nothing -- a contains on a new
+//   ID does not make a later check_and_add of it a
+//   duplicate. snapshot is the held IDs oldest first,
+//   size is its length, capacity is the fixed capacity.
+// - Reset: reset clears the held IDs and all three
+//   counters, leaving the capacity unchanged, so an ID
+//   held before the reset is accepted as new after it.
+//
+// Representation: the fixed capacity, the held IDs as a
+// Vec in first-acceptance order (oldest first, so
+// eviction drops the head), and the three counters.
+// Contracts talk about the detector through specs.model
+// -- the (held IDs, accepted, duplicates, evicted) tuple
+// -- and the after_check spec function, never about Vec
+// indices. The ghost invariant (stated in specs/ as
+// `well_formed`) is: capacity at least 1, held length at
+// most the capacity, held IDs distinct, and accepted
+// equal to held length + evicted. It discharges the
+// arithmetic below, which is what makes #[total] honest:
+// - no overflow in the counters (check_and_add requires
+//   headroom for the one counter it increments);
+// - no out-of-range index (the scans stop at the Vec's
+//   length, and the tail helper starts past the head it
+//   drops, which exists because eviction only happens at
+//   a full window of capacity at least 1).
+//
+// Contract style follows the Rattle guide: specs/
+// vocabulary, self.old/self.new, #[total] for no-panic +
+// termination.
+// https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md
+//
+// Status: written and reviewed against the guide. Machine-
+// checking needs the 32 GiB Rattle build; pending hardware.
+// The same contracts run today in
+// ../../demos/dedupe_window.py under contractcheck
+// (runtime checking, not proof). One honest difference:
+// Python integers are unbounded, so the demo checks the
+// u64 ID range explicitly and raises on an ID outside
+// it, while here IDs are u64 by type. The contract shape
+// -- bounded distinct window, FIFO eviction, no refresh
+// on duplicate, an evicted ID accepted again -- is the
+// same in both.
+
+#[derive(Drop)]
+pub struct DedupeWindow {
+    // The window size N: the most distinct IDs held at
+    // once. At least 1, fixed at construction.
+    capacity: u64,
+    // Held IDs in first-acceptance order, oldest first.
+    // Distinct, and never longer than the capacity.
+    ids: Vec<u64>,
+    // New IDs recorded since construction or reset.
+    accepted: u64,
+    // check_and_add calls that found the ID held.
+    duplicates: u64,
+    // Held IDs dropped to make room at a full window.
+    evicted: u64,
+}
+
+impl DedupeWindow {
+    // A new detector: capacity fixed, nothing held, all
+    // counters zero. The capacity must be real -- at
+    // least 1; a zero window that remembers nothing is a
+    // requires clause the caller must discharge, not a
+    // case the constructor repairs.
+    #[total]
+    pub fn new(capacity: u64) -> DedupeWindow
+        requires {
+            1 ≤ capacity
+        }
+        ensures {
+            specs.model result ≡ ([], 0, 0, 0)
+            × specs.capacity result ≡ capacity
+            × specs.well_formed result
+        }
+    {
+        DedupeWindow {
+            capacity,
+            ids: Vec::new(),
+            accepted: 0,
+            duplicates: 0,
+            evicted: 0,
+        }
+    }
+
+    // True if the ID is already held -- a duplicate, and
+    // its position is not refreshed. False if it is new:
+    // recorded as the newest held ID, evicting exactly
+    // the oldest first if the window was full.
+    #[total]
+    pub fn check_and_add(
+        &mut self,
+        message_id: u64,
+    ) -> bool
+        requires {
+            specs.accepted self.old
+                < 18446744073709551615
+            × specs.duplicates self.old
+                < 18446744073709551615
+            × specs.evicted self.old
+                < 18446744073709551615
+        }
+        ensures {
+            result
+                ≡ specs.check_result self.old message_id
+            × specs.model self.new
+                ≡ specs.after_check self.old message_id
+            × specs.capacity self.new
+                ≡ specs.capacity self.old
+            × specs.well_formed self.new
+        }
+    {
+        if self.held(message_id) {
+            // A duplicate moves nothing but its counter:
+            // no refresh, so FIFO order is preserved.
+            self.duplicates += 1;
+            true
+        } else {
+            if self.ids.len() as u64 == self.capacity {
+                self.ids = self.without_oldest();
+                self.evicted += 1;
+            }
+            self.ids.push(message_id);
+            self.accepted += 1;
+            false
+        }
+    }
+
+    // True exactly when the ID is currently held. Pure:
+    // asking records nothing and refreshes nothing.
+    #[total]
+    pub fn contains(&self, message_id: u64) -> bool
+        ensures {
+            result
+                ≡ specs.member message_id
+                    (specs.ids self.now)
+            × specs.model self.now ≡ specs.model self.old
+        }
+    {
+        self.held(message_id)
+    }
+
+    // Distinct IDs currently held; never above the
+    // capacity. Pure.
+    #[total]
+    pub fn size(&self) -> u64
+        ensures {
+            result ≡ specs.size self.now
+            × result ≤ specs.capacity self.now
+        }
+    {
+        self.ids.len() as u64
+    }
+
+    // The fixed window size N. Pure.
+    #[total]
+    pub fn capacity(&self) -> u64
+        ensures {
+            result ≡ specs.capacity self.now
+            × 1 ≤ result
+        }
+    {
+        self.capacity
+    }
+
+    // The held IDs, oldest first. Pure.
+    #[total]
+    pub fn snapshot(&self) -> Vec<u64>
+        ensures {
+            result ≡ specs.ids self.now
+            × specs.model self.now ≡ specs.model self.old
+        }
+    {
+        let mut out: Vec<u64> = Vec::new();
+        let mut i = 0;
+        while i < self.ids.len() {
+            out.push(*self.ids.at(i));
+            i += 1;
+        }
+        out
+    }
+
+    // (accepted, duplicates, evicted) since construction
+    // or the last reset. Pure.
+    #[total]
+    pub fn stats(&self) -> (u64, u64, u64)
+        ensures {
+            result ≡ specs.stats self.now
+            × specs.accepted self.now
+                ≡ specs.size self.now
+                    + specs.evicted self.now
+        }
+    {
+        (self.accepted, self.duplicates, self.evicted)
+    }
+
+    // Clear the held IDs and all counters; the capacity
+    // is unchanged, so an ID held before the reset is
+    // accepted as new after it.
+    #[total]
+    pub fn reset(&mut self)
+        ensures {
+            specs.model self.new ≡ ([], 0, 0, 0)
+            × specs.capacity self.new
+                ≡ specs.capacity self.old
+            × specs.well_formed self.new
+        }
+    {
+        self.ids = Vec::new();
+        self.accepted = 0;
+        self.duplicates = 0;
+        self.evicted = 0;
+    }
+
+    // Whether the ID is among the held IDs: the
+    // membership scan both check_and_add and contains
+    // answer from.
+    #[total]
+    fn held(&self, message_id: u64) -> bool
+        ensures {
+            result
+                ≡ specs.member message_id
+                    (specs.ids self.now)
+        }
+    {
+        let mut i = 0;
+        while i < self.ids.len() {
+            if *self.ids.at(i) == message_id {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    // The held IDs with the oldest dropped, order kept:
+    // the eviction step at a full window. Only called
+    // when the window is full, so a head exists to drop.
+    #[total]
+    fn without_oldest(&self) -> Vec<u64>
+        ensures {
+            result ≡ specs.drop_oldest (specs.ids self.now)
+        }
+    {
+        let mut out: Vec<u64> = Vec::new();
+        let mut i = 1;
+        while i < self.ids.len() {
+            out.push(*self.ids.at(i));
+            i += 1;
+        }
+        out
+    }
+}

@@ -1,0 +1,153 @@
+-- Contract vocabulary for dedupe-window, following the
+-- guide's specs/Lib.antt pattern. Contracts see
+-- mathematical values: the detector is its model tuple
+-- (held IDs oldest first, accepted, duplicates, evicted),
+-- the capacity is fixed at construction, and every
+-- operation is a function of the model, the capacity, and
+-- the ID handed to it. Reviewing `after_check` is
+-- reviewing the contract: if its duplicate arm refreshed
+-- the ID's position, every ensures clause would prove an
+-- LRU detector whose hot duplicates never age out; if its
+-- full arm dropped the newest ID instead of the oldest,
+-- the clauses would prove a detector that forgets recent
+-- IDs first. The FIFO, no-refresh discipline lives in
+-- these definitions.
+
+from Prim.Native.Nat use ℕ
+
+from std.List use length
+
+abbrev pub capacity : DedupeWindow → ℕ
+
+capacity detector = detector.capacity
+
+-- The held IDs, oldest first: the last `capacity`
+-- distinct IDs accepted, in first-acceptance order.
+abbrev pub ids : DedupeWindow → List ℕ
+
+ids detector = list_of detector.ids
+
+-- A Vec<u64> seen as the mathematical list of its
+-- elements.
+abbrev pub list_of : Vec ℕ → List ℕ
+
+list_of v = v
+
+abbrev pub accepted : DedupeWindow → ℕ
+
+accepted detector = detector.accepted
+
+abbrev pub duplicates : DedupeWindow → ℕ
+
+duplicates detector = detector.duplicates
+
+abbrev pub evicted : DedupeWindow → ℕ
+
+evicted detector = detector.evicted
+
+-- The model: everything about the detector that can
+-- change. The history of IDs seen reaches the answer
+-- only through this tuple; an evicted ID is in none of
+-- it, which is exactly why it may be accepted again.
+abbrev pub model :
+    DedupeWindow → (List ℕ × ℕ × ℕ × ℕ)
+
+model detector =
+    ( list_of detector.ids
+    , detector.accepted
+    , detector.duplicates
+    , detector.evicted )
+
+abbrev pub size : DedupeWindow → ℕ
+
+size detector = length (ids detector)
+
+abbrev pub stats : DedupeWindow → (ℕ × ℕ × ℕ)
+
+stats detector =
+    ( detector.accepted
+    , detector.duplicates
+    , detector.evicted )
+
+-- Membership, in one place: an ID is a duplicate exactly
+-- when it is in the held list. There is no other memory
+-- to consult, so an ID outside the list -- never seen,
+-- evicted, or cleared by reset -- is new.
+abbrev pub member : ℕ → List ℕ → Bool
+
+member message_id [] = false
+
+member message_id (head :: rest) =
+    if message_id ≡ head
+    then true
+    else member message_id rest
+
+-- The held list with its oldest element dropped, order
+-- kept. The empty arm is unreachable from check_and_add,
+-- which evicts only at a full window of capacity at
+-- least 1; it is defined so the function is total.
+abbrev pub drop_oldest : List ℕ → List ℕ
+
+drop_oldest [] = []
+
+drop_oldest (head :: rest) = rest
+
+-- Distinctness, pairwise through membership: no held ID
+-- appears twice, so size counts distinct IDs and the
+-- capacity bounds distinct memory, not calls.
+abbrev pub distinct : List ℕ → Prop
+
+distinct [] = True
+
+distinct (head :: rest) =
+    member head rest ≡ false × distinct rest
+
+-- What check_and_add does to the model, arm by arm.
+-- Held: a duplicate -- the held list is unchanged, no
+-- refresh, only the duplicate counter rises. New at a
+-- window that is not full: the ID joins at the newest
+-- end. New at a full window: exactly the oldest ID is
+-- dropped first, so the length stays at the capacity
+-- and the dropped ID leaves the model entirely.
+abbrev pub after_check :
+    DedupeWindow → ℕ → (List ℕ × ℕ × ℕ × ℕ)
+
+after_check detector message_id =
+    if member message_id (ids detector) ≡ true
+    then
+        ( ids detector
+        , accepted detector
+        , duplicates detector + 1
+        , evicted detector )
+    else if length (ids detector) ≡ capacity detector
+    then
+        ( drop_oldest (ids detector) ++ [ message_id ]
+        , accepted detector + 1
+        , duplicates detector
+        , evicted detector + 1 )
+    else
+        ( ids detector ++ [ message_id ]
+        , accepted detector + 1
+        , duplicates detector
+        , evicted detector )
+
+abbrev pub check_result : DedupeWindow → ℕ → Bool
+
+check_result detector message_id =
+    member message_id (ids detector)
+
+-- The ghost invariant every DedupeWindow carries: a
+-- capacity of at least 1, held length at most the
+-- capacity, held IDs distinct, and every accepted ID
+-- either held or evicted. Reviewing this definition is
+-- part of reviewing the contract: without the distinct
+-- and length arms, "size is the distinct IDs held, at
+-- most the capacity" has no fixed meaning.
+abbrev pub well_formed : DedupeWindow → Prop
+
+well_formed detector =
+    1 ≤ capacity detector
+    × length (ids detector) ≤ capacity detector
+    × distinct (ids detector)
+    × accepted detector
+        ≡ length (ids detector) + evicted detector
