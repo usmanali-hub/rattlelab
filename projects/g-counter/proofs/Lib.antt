@@ -1,0 +1,157 @@
+-- Proof obligations for g-counter, in the guide's
+-- `needs`-record shape. Sketch of obligations and
+-- discharge routes; not yet machine-checked (see
+-- ../README.md, Status). Every obligation below is listed
+-- so the pending machine check has a checklist; none is
+-- claimed discharged until AnTT accepts it. The lemmas
+-- marked "handwritten" need induction on the counts list.
+
+from RattleGenerated.Prelude use ThisTarget
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.g_counter.crate.needs as needs
+
+-- Shared lemmas about the counts list. Stated here so
+-- they are not smuggled into the per-function
+-- obligations:
+-- - lookup_insert_max (handwritten, induction on the
+--   list): the lookup of any replica in insert_max entry
+--   list is the larger of its lookup in the list and,
+--   for the entry's own replica, the entry's count.
+--   Inserting by maximum lowers nothing and drops
+--   nothing, and keeps the list sorted.
+-- - lookup_merged (handwritten, induction on the first
+--   list through lookup_insert_max): for every replica,
+--   lookup in merged_counts left right is the larger of
+--   its lookups in left and right. This one equation is
+--   the merge contract read slot by slot: no count
+--   decreases, the value is the sum of the per-replica
+--   maxima (value_of over a sorted list is the sum over
+--   its replicas), and each side's value is at most the
+--   merged value.
+-- - merge_algebra: idempotence, commutativity, and
+--   associativity of merged_counts on sorted lists, from
+--   lookup_merged plus extensionality -- two sorted
+--   lists with the same lookup at every replica and the
+--   same known set are the same list -- because larger
+--   is idempotent, commutative, and associative on each
+--   slot. Convergence is this lemma read across
+--   replicas: merging the same set of states in any
+--   order, with duplicates, lands on one counts list.
+-- - stale_merge: if every lookup in the stale list is at
+--   or below the matching lookup in the current list,
+--   merged_counts current stale is current, by
+--   lookup_merged and extensionality. Increments learned
+--   since the stale copy was taken survive it; this is
+--   the clause a last-writer-wins merge cannot state.
+-- - lookup_raised (handwritten, induction on the list):
+--   raising a present replica's slot by an amount raises
+--   its lookup by exactly that amount, leaves every
+--   other lookup unchanged, keeps the list sorted, and
+--   raises value_of by exactly the amount. Presence of
+--   the own slot is well_formed's second arm.
+-- - insert_zero_value (handwritten, induction on the
+--   list): inserting a zero slot for an unknown replica
+--   keeps the list sorted, makes that replica known at
+--   lookup 0, leaves every other lookup unchanged, and
+--   leaves value_of unchanged.
+
+-- `new`: the model is the constructor pair by
+-- definition; the single entry is sorted, the own
+-- replica is known, and the value is 0.
+pub new {𝓁} : needs.new-needs {𝓁}
+
+new = record { returns = λ known. grind_qf }
+
+-- `increment`: the raised helper discharges the
+-- raised_counts equation entry by entry, lookup_raised
+-- gives the exact rise of the own slot and of the value
+-- with every other slot untouched, and the requires
+-- clause is the no-overflow obligation on the returned
+-- sum (which also bounds the own slot, since counts are
+-- non-negative).
+pub increment {𝓁} : needs.increment-needs {𝓁}
+
+increment = record { returns = λ known. grind_qf }
+
+-- `merge`: the two-pointer walk discharges the
+-- merged_counts equation -- smaller replica taken whole,
+-- equal replicas taking the larger count, tails copied
+-- -- and lookup_merged gives the per-replica maximum,
+-- the value as the sum of the maxima, and each side's
+-- value at most the result. Idempotence,
+-- commutativity, associativity, and the stale-merge
+-- clause are merge_algebra and stale_merge over the
+-- same equation. The requires clause is the no-overflow
+-- obligation on the returned sum; `other` is borrowed,
+-- so it is unchanged by construction.
+pub merge {𝓁} : needs.merge-needs {𝓁}
+
+merge = record { returns = λ known. grind_qf }
+
+-- `value` / `count` / `snapshot` / `replica_id`: the
+-- results are the spec functions by definition -- the
+-- total walk sums the counts, the count scan stops at
+-- the matching entry or the end of the Vec, which is
+-- lookup with absent read as 0 -- and &self, so asking
+-- cannot increment, merge, or fork anything. The value
+-- requires clause is its no-overflow obligation.
+pub value {𝓁} : needs.value-needs {𝓁}
+
+value = record { returns = λ known. grind_qf }
+
+pub count {𝓁} : needs.count-needs {𝓁}
+
+count = record { returns = λ known. grind_qf }
+
+pub snapshot {𝓁} : needs.snapshot-needs {𝓁}
+
+snapshot = record { returns = λ known. grind_qf }
+
+pub replica_id {𝓁} : needs.replica_id-needs {𝓁}
+
+replica_id = record { returns = λ known. grind_qf }
+
+-- `fork`: the with_zero helper discharges the
+-- insert_zero equation, insert_zero_value gives the
+-- same value with the new replica known at zero and
+-- every carried count unchanged, and the requires
+-- clause -- the new ID not already known -- is what
+-- keeps the fork's list strictly sorted with the new
+-- replica owning exactly one slot. &self, so the
+-- original is unchanged.
+pub fork {𝓁} : needs.fork-needs {𝓁}
+
+fork = record { returns = λ known. grind_qf }
+
+-- `total`: induction on the counts list (handwritten):
+-- the running sum after each entry is value_of of the
+-- entries so far, and the requires clause bounds every
+-- partial sum by the whole.
+pub total {𝓁} : needs.total-needs {𝓁}
+
+total = record { returns = λ known. grind_qf }
+
+-- `raised`: entry by entry against raised_counts; the
+-- own entry, present by well_formed, is the one whose
+-- count rises.
+pub raised {𝓁} : needs.raised-needs {𝓁}
+
+raised = record { returns = λ known. grind_qf }
+
+-- `merged_with`: the two-pointer walk against
+-- merged_counts, by induction on the two lists together:
+-- the head cases are insert_max's three arms read in
+-- order, and the tail loops are merged_counts against
+-- the empty list.
+pub merged_with {𝓁} : needs.merged_with-needs {𝓁}
+
+merged_with = record { returns = λ known. grind_qf }
+
+-- `with_zero`: the insertion walk against insert_zero;
+-- the zero slot lands before the first larger replica
+-- or at the end, exactly once.
+pub with_zero {𝓁} : needs.with_zero-needs {𝓁}
+
+with_zero = record { returns = λ known. grind_qf }

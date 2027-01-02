@@ -1,0 +1,439 @@
+// g-counter: a grow-only CRDT counter. Each replica owns
+// one slot, increments only its own slot, and merges by
+// taking the per-replica maximum, so replicas that
+// exchange state in any order, any number of times,
+// converge on the same value with no increment lost and
+// none counted twice. There is deliberately no decrement
+// and no reset: grow-only is the contract, not a missing
+// feature to add downstream.
+//
+// The contract, in plain English:
+// - Shape and identity: a counter belongs to one replica,
+//   named by a u64 replica ID fixed at construction. Its
+//   state is a map from replica ID to that replica's
+//   count, its own ID always present (starting at 0).
+//   Snapshot is the map sorted by replica, known zero
+//   slots included.
+// - Increment is exact and local: increment(n) adds
+//   exactly n to this replica's own slot and to no other
+//   slot, and returns the new value, exactly n more than
+//   before. The value never decreases under increment;
+//   increment(0) changes nothing.
+// - Value is the sum: value is exactly the sum of the
+//   per-replica counts, and count(r) is r's stored count,
+//   or 0 for a replica never seen. The queries are pure.
+// - Merge is per-replica maximum: merge(other) sets each
+//   replica's count to the maximum of the two counters'
+//   counts for that replica, over the union of the
+//   replicas either side knows, and returns the new
+//   value. No count ever decreases under merge, so the
+//   value after a merge is at least each side's value
+//   before it, and equals the sum of the per-replica
+//   maxima. The other counter is unchanged.
+// - Merge algebra: merge is idempotent (merging the same
+//   state again, or itself, changes nothing), commutative,
+//   and associative, because per-replica maximum is.
+//   Delivery order and duplicate delivery do not matter:
+//   replicas that have merged the same set of states hold
+//   the same counts and the same value.
+// - A stale merge loses nothing: merging an older copy,
+//   whose counts are component-wise at or below the
+//   current counts, changes nothing. Increments learned
+//   since the stale copy was taken survive it.
+// - Fork: fork(new_replica), for an ID not already known
+//   to this counter, returns a new counter for that
+//   replica carrying a copy of these counts plus its own
+//   zero slot, at the same value; this counter is
+//   unchanged. Forking onto a known ID is a requires
+//   clause the caller must discharge, because two live
+//   replicas on one slot lose increments under maximum.
+//
+// Representation: the own replica ID and the counts as a
+// Vec of (replica, count) entries sorted by replica, so
+// merge is a two-pointer walk and snapshot is the Vec
+// itself. Contracts talk about the counter through
+// specs.model -- the (own replica, sorted counts) pair --
+// and the after_increment / after_merge / after_fork spec
+// functions, never about Vec indices. The ghost invariant
+// (stated in specs/ as `well_formed`) is: entries sorted
+// by strictly increasing replica, and the own replica
+// among them. It discharges the arithmetic below, which
+// is what makes #[total] honest:
+// - no overflow in the own slot or the returned value
+//   (increment requires headroom for the value it
+//   returns; merge and value require the sum of the
+//   per-replica counts to fit u64);
+// - no out-of-range index (every scan stops at the Vec's
+//   length, and the merge walk advances each index only
+//   while it is inside its Vec).
+//
+// Contract style follows the Rattle guide: specs/
+// vocabulary, self.old/self.new, #[total] for no-panic +
+// termination.
+// https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md
+//
+// Status: written and reviewed against the guide. Machine-
+// checking needs the 32 GiB Rattle build; pending hardware.
+// The same contracts run today in ../../demos/g_counter.py
+// under contractcheck (runtime checking, not proof). One
+// honest difference: Python integers are unbounded, so the
+// demo checks the u64 ID and count ranges explicitly and
+// raises, and its value() needs no bound, while here IDs
+// and counts are u64 by type and value(), increment(), and
+// merge() carry a requires clause that the returned sum
+// fits u64. The contract shape -- own-slot increment,
+// per-replica-maximum merge, value as the sum, stale
+// merges powerless -- is the same in both.
+
+#[derive(Drop)]
+pub struct ReplicaCount {
+    replica: u64,
+    count: u64,
+}
+
+#[derive(Drop)]
+pub struct GCounter {
+    // This replica's ID, fixed at construction. Replica
+    // IDs must be unique across live replicas; assigning
+    // them is the caller's deployment obligation.
+    replica: u64,
+    // Known replicas and their counts, sorted by replica,
+    // the own replica always present. A replica never
+    // seen is absent, which count reads as 0.
+    counts: Vec<ReplicaCount>,
+}
+
+impl GCounter {
+    // A new counter for `replica`: its own slot present
+    // at zero, no other replica known, value 0.
+    #[total]
+    pub fn new(replica: u64) -> GCounter
+        ensures {
+            specs.model result ≡ (replica, [(replica, 0)])
+            × specs.value result ≡ 0
+            × specs.well_formed result
+        }
+    {
+        let mut counts: Vec<ReplicaCount> = Vec::new();
+        counts.push(ReplicaCount { replica, count: 0 });
+        GCounter { replica, counts }
+    }
+
+    // Add `amount` to this replica's own slot only, and
+    // return the new value: exactly `amount` more than
+    // before, every other slot untouched. Grow-only, so
+    // there is no negative amount to reject here -- the
+    // u64 type states it -- and no decrement beside it.
+    #[total]
+    pub fn increment(&mut self, amount: u64) -> u64
+        requires {
+            specs.value self.old + amount
+                ≤ 18446744073709551615
+        }
+        ensures {
+            specs.model self.new
+                ≡ specs.after_increment self.old amount
+            × result ≡ specs.value self.new
+            × result ≡ specs.value self.old + amount
+            × specs.well_formed self.new
+        }
+    {
+        self.counts = self.raised(amount);
+        self.total()
+    }
+
+    // Fold `other` in by per-replica maximum over the
+    // union of known replicas, and return the new value:
+    // the sum of the per-replica maxima, at least each
+    // side's value before. Idempotent, commutative,
+    // associative; merging a stale copy changes nothing.
+    // `other` is borrowed, so it cannot be changed.
+    #[total]
+    pub fn merge(&mut self, other: &GCounter) -> u64
+        requires {
+            specs.value_of
+                (specs.merged_counts
+                    (specs.counts self.old)
+                    (specs.counts other.now))
+                ≤ 18446744073709551615
+        }
+        ensures {
+            specs.model self.new
+                ≡ specs.after_merge self.old other.now
+            × result ≡ specs.value self.new
+            × specs.value self.old ≤ result
+            × specs.value other.now ≤ result
+            × specs.well_formed self.new
+        }
+    {
+        self.counts = self.merged_with(other);
+        self.total()
+    }
+
+    // The counter's value: the sum of the per-replica
+    // counts. Pure.
+    #[total]
+    pub fn value(&self) -> u64
+        requires {
+            specs.value self.now
+                ≤ 18446744073709551615
+        }
+        ensures {
+            result ≡ specs.value self.now
+            × specs.model self.now ≡ specs.model self.old
+        }
+    {
+        self.total()
+    }
+
+    // `replica`'s stored count, or 0 if that replica has
+    // never been seen. Pure.
+    #[total]
+    pub fn count(&self, replica: u64) -> u64
+        ensures {
+            result ≡ specs.count_of self.now replica
+            × specs.model self.now ≡ specs.model self.old
+        }
+    {
+        let mut i = 0;
+        while i < self.counts.len() {
+            if self.counts.at(i).replica == replica {
+                return self.counts.at(i).count;
+            }
+            i += 1;
+        }
+        0
+    }
+
+    // The state as (replica, count) entries sorted by
+    // replica, known zero slots included. Pure.
+    #[total]
+    pub fn snapshot(&self) -> Vec<ReplicaCount>
+        ensures {
+            result ≡ specs.counts self.now
+            × specs.model self.now ≡ specs.model self.old
+        }
+    {
+        let mut out: Vec<ReplicaCount> = Vec::new();
+        let mut i = 0;
+        while i < self.counts.len() {
+            out.push(ReplicaCount {
+                replica: self.counts.at(i).replica,
+                count: self.counts.at(i).count,
+            });
+            i += 1;
+        }
+        out
+    }
+
+    // A new counter for `new_replica` carrying a copy of
+    // these counts plus its own zero slot, at the same
+    // value; this counter is unchanged. The new ID must
+    // not already be known here: forking onto a known ID
+    // would put two live replicas on one slot, and
+    // maximum-merge would keep only the larger count.
+    // Uniqueness against replicas this counter has never
+    // seen is still the caller's obligation.
+    #[total]
+    pub fn fork(&self, new_replica: u64) -> GCounter
+        requires {
+            specs.known self.old new_replica ≡ false
+        }
+        ensures {
+            specs.model result
+                ≡ specs.after_fork self.old new_replica
+            × specs.value result ≡ specs.value self.old
+            × specs.model self.now ≡ specs.model self.old
+            × specs.well_formed result
+        }
+    {
+        GCounter {
+            replica: new_replica,
+            counts: self.with_zero(new_replica),
+        }
+    }
+
+    // This counter's own replica ID, fixed at
+    // construction. Pure.
+    #[total]
+    pub fn replica_id(&self) -> u64
+        ensures {
+            result ≡ specs.replica self.now
+            × specs.model self.now ≡ specs.model self.old
+        }
+    {
+        self.replica
+    }
+
+    // The sum of the stored counts: value(), and the
+    // return of increment() and merge(), share this walk.
+    #[total]
+    fn total(&self) -> u64
+        requires {
+            specs.value self.now
+                ≤ 18446744073709551615
+        }
+        ensures {
+            result ≡ specs.value self.now
+        }
+    {
+        let mut sum = 0;
+        let mut i = 0;
+        while i < self.counts.len() {
+            sum += self.counts.at(i).count;
+            i += 1;
+        }
+        sum
+    }
+
+    // The counts with the own slot raised by `amount`,
+    // order and every other slot kept: the increment
+    // step. The own slot is present by well_formed, so
+    // exactly one entry rises.
+    #[total]
+    fn raised(&self, amount: u64) -> Vec<ReplicaCount>
+        ensures {
+            result
+                ≡ specs.raised_counts
+                    (specs.counts self.now)
+                    (specs.replica self.now)
+                    amount
+        }
+    {
+        let mut out: Vec<ReplicaCount> = Vec::new();
+        let mut i = 0;
+        while i < self.counts.len() {
+            let entry = self.counts.at(i);
+            if entry.replica == self.replica {
+                out.push(ReplicaCount {
+                    replica: entry.replica,
+                    count: entry.count + amount,
+                });
+            } else {
+                out.push(ReplicaCount {
+                    replica: entry.replica,
+                    count: entry.count,
+                });
+            }
+            i += 1;
+        }
+        out
+    }
+
+    // The per-replica maximum of these counts and
+    // `other`'s, over the union, sorted: a two-pointer
+    // walk over the two sorted Vecs. The smaller replica
+    // is taken whole, equal replicas take the larger
+    // count, and whichever Vec runs out first leaves its
+    // tail to be copied. Maximum, never sum and never
+    // overwrite, is what makes a stale merge powerless.
+    #[total]
+    fn merged_with(
+        &self,
+        other: &GCounter,
+    ) -> Vec<ReplicaCount>
+        ensures {
+            result
+                ≡ specs.merged_counts
+                    (specs.counts self.now)
+                    (specs.counts other.now)
+        }
+    {
+        let mut out: Vec<ReplicaCount> = Vec::new();
+        let mut i = 0;
+        let mut j = 0;
+        while i < self.counts.len()
+            && j < other.counts.len()
+        {
+            let mine = self.counts.at(i);
+            let theirs = other.counts.at(j);
+            if mine.replica < theirs.replica {
+                out.push(ReplicaCount {
+                    replica: mine.replica,
+                    count: mine.count,
+                });
+                i += 1;
+            } else if theirs.replica < mine.replica {
+                out.push(ReplicaCount {
+                    replica: theirs.replica,
+                    count: theirs.count,
+                });
+                j += 1;
+            } else {
+                out.push(ReplicaCount {
+                    replica: mine.replica,
+                    count: if mine.count < theirs.count {
+                        theirs.count
+                    } else {
+                        mine.count
+                    },
+                });
+                i += 1;
+                j += 1;
+            }
+        }
+        while i < self.counts.len() {
+            let mine = self.counts.at(i);
+            out.push(ReplicaCount {
+                replica: mine.replica,
+                count: mine.count,
+            });
+            i += 1;
+        }
+        while j < other.counts.len() {
+            let theirs = other.counts.at(j);
+            out.push(ReplicaCount {
+                replica: theirs.replica,
+                count: theirs.count,
+            });
+            j += 1;
+        }
+        out
+    }
+
+    // These counts with a zero slot for `new_replica`
+    // inserted in sorted position: the fork step. The
+    // caller has discharged that the ID is not already
+    // present, so the result stays strictly sorted.
+    #[total]
+    fn with_zero(
+        &self,
+        new_replica: u64,
+    ) -> Vec<ReplicaCount>
+        requires {
+            specs.known self.old new_replica ≡ false
+        }
+        ensures {
+            result
+                ≡ specs.insert_zero
+                    (specs.counts self.now)
+                    new_replica
+        }
+    {
+        let mut out: Vec<ReplicaCount> = Vec::new();
+        let mut i = 0;
+        let mut inserted = false;
+        while i < self.counts.len() {
+            let entry = self.counts.at(i);
+            if !inserted && new_replica < entry.replica {
+                out.push(ReplicaCount {
+                    replica: new_replica,
+                    count: 0,
+                });
+                inserted = true;
+            }
+            out.push(ReplicaCount {
+                replica: entry.replica,
+                count: entry.count,
+            });
+            i += 1;
+        }
+        if !inserted {
+            out.push(ReplicaCount {
+                replica: new_replica,
+                count: 0,
+            });
+        }
+        out
+    }
+}

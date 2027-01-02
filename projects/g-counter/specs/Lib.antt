@@ -1,0 +1,232 @@
+-- Contract vocabulary for g-counter, following the
+-- guide's specs/Lib.antt pattern. Contracts see
+-- mathematical values: the counter is its model pair
+-- (own replica, counts sorted by replica), and every
+-- operation is a function of the model. Reviewing
+-- `merged_counts` is reviewing the contract: it is
+-- defined through `insert_max`, per-replica maximum
+-- over the union. If it summed the two sides instead,
+-- every ensures clause would prove a counter that
+-- double-counts shared history on every re-merge; if it
+-- took the other side's counts wholesale, the clauses
+-- would prove a last-writer-wins counter that loses
+-- increments to any stale copy. The grow-only discipline
+-- lives in these definitions.
+
+from Prim.Native.Nat use ℕ
+
+abbrev pub replica : GCounter → ℕ
+
+replica counter = counter.replica
+
+-- The known replicas and their counts, sorted by
+-- replica, the own replica always present. A replica
+-- never seen is absent, which `lookup` reads as 0.
+abbrev pub counts : GCounter → List (ℕ × ℕ)
+
+counts counter = list_of counter.counts
+
+-- A Vec<ReplicaCount> seen as the mathematical list of
+-- its (replica, count) pairs.
+abbrev pub list_of : Vec (ℕ × ℕ) → List (ℕ × ℕ)
+
+list_of v = v
+
+-- The model: everything about the counter that can
+-- change. Two counters with the same counts have the
+-- same value whatever replica they belong to, which is
+-- what convergence means.
+abbrev pub model : GCounter → (ℕ × List (ℕ × ℕ))
+
+model counter =
+    ( counter.replica
+    , list_of counter.counts )
+
+-- A replica's count in a counts list, 0 when absent.
+-- This is the whole reading of a slot: there is no
+-- other place a count can hide.
+abbrev pub lookup : ℕ → List (ℕ × ℕ) → ℕ
+
+lookup sought [] = 0
+
+lookup sought ((entry_replica, entry_count) :: rest) =
+    if sought ≡ entry_replica
+    then entry_count
+    else lookup sought rest
+
+abbrev pub count_of : GCounter → ℕ → ℕ
+
+count_of counter sought = lookup sought (counts counter)
+
+-- Whether a replica is known at all, zero slot included.
+-- Fork's requires clause is stated with this, not with
+-- lookup, because a known zero slot is still taken.
+abbrev pub known : GCounter → ℕ → Bool
+
+known counter sought =
+    known_in sought (counts counter)
+
+abbrev pub known_in : ℕ → List (ℕ × ℕ) → Bool
+
+known_in sought [] = false
+
+known_in sought ((entry_replica, entry_count) :: rest) =
+    if sought ≡ entry_replica
+    then true
+    else known_in sought rest
+
+-- The value of a counts list: the sum of its counts.
+abbrev pub value_of : List (ℕ × ℕ) → ℕ
+
+value_of [] = 0
+
+value_of ((entry_replica, entry_count) :: rest) =
+    entry_count + value_of rest
+
+abbrev pub value : GCounter → ℕ
+
+value counter = value_of (counts counter)
+
+-- The larger of two counts, in one place. Maximum is
+-- the merge: idempotent, commutative, and associative
+-- on each slot, which is where the merge algebra comes
+-- from.
+abbrev pub larger : ℕ → ℕ → ℕ
+
+larger left right =
+    if left < right then right else left
+
+-- Insert one (replica, count) entry into a sorted counts
+-- list by maximum: an entry for a known replica keeps
+-- the larger count in place, an entry for a new replica
+-- joins in sorted position. Nothing already present is
+-- ever lowered or dropped.
+abbrev pub insert_max :
+    (ℕ × ℕ) → List (ℕ × ℕ) → List (ℕ × ℕ)
+
+insert_max entry [] = [ entry ]
+
+insert_max (entry_replica, entry_count)
+    ((head_replica, head_count) :: rest) =
+    if entry_replica < head_replica
+    then
+        (entry_replica, entry_count)
+            :: (head_replica, head_count) :: rest
+    else if entry_replica ≡ head_replica
+    then
+        (head_replica, larger head_count entry_count)
+            :: rest
+    else
+        (head_replica, head_count)
+            :: insert_max (entry_replica, entry_count) rest
+
+-- The merge of two counts lists: every entry of the
+-- first inserted by maximum into the second. Read
+-- through `lookup`, the merged count of each replica is
+-- the larger of the two sides' counts for it, over the
+-- union -- which is the definition the proof uses for
+-- idempotence, commutativity, associativity, and the
+-- stale-merge clause.
+abbrev pub merged_counts :
+    List (ℕ × ℕ) → List (ℕ × ℕ) → List (ℕ × ℕ)
+
+merged_counts [] other = other
+
+merged_counts (entry :: rest) other =
+    insert_max entry (merged_counts rest other)
+
+-- The counts with one replica's slot raised by an
+-- amount, every other slot untouched. The own slot is
+-- present by well_formed, so exactly one entry rises;
+-- on a list without the replica this is the identity,
+-- which is why well_formed is part of the contract.
+abbrev pub raised_counts :
+    List (ℕ × ℕ) → ℕ → ℕ → List (ℕ × ℕ)
+
+raised_counts [] sought amount = []
+
+raised_counts ((entry_replica, entry_count) :: rest)
+    sought amount =
+    if entry_replica ≡ sought
+    then
+        (entry_replica, entry_count + amount) :: rest
+    else
+        (entry_replica, entry_count)
+            :: raised_counts rest sought amount
+
+-- The counts with a zero slot for a new replica inserted
+-- in sorted position. Fork's requires clause (the ID not
+-- already known) is what keeps the result strictly
+-- sorted with one entry per replica.
+abbrev pub insert_zero :
+    List (ℕ × ℕ) → ℕ → List (ℕ × ℕ)
+
+insert_zero [] new_replica = [ (new_replica, 0) ]
+
+insert_zero ((head_replica, head_count) :: rest)
+    new_replica =
+    if new_replica < head_replica
+    then
+        (new_replica, 0)
+            :: (head_replica, head_count) :: rest
+    else
+        (head_replica, head_count)
+            :: insert_zero rest new_replica
+
+-- What increment does to the model: the own slot rises
+-- by exactly the amount, nothing else moves, the own
+-- replica is unchanged.
+abbrev pub after_increment :
+    GCounter → ℕ → (ℕ × List (ℕ × ℕ))
+
+after_increment counter amount =
+    ( replica counter
+    , raised_counts
+        (counts counter) (replica counter) amount )
+
+-- What merge does to the model: the counts become the
+-- per-replica maximum over the union, the own replica
+-- is unchanged. The other counter's replica does not
+-- take over; merging is learning, not becoming.
+abbrev pub after_merge :
+    GCounter → GCounter → (ℕ × List (ℕ × ℕ))
+
+after_merge counter other =
+    ( replica counter
+    , merged_counts (counts counter) (counts other) )
+
+-- What fork produces: the same counts plus the new
+-- replica's zero slot, belonging to the new replica, at
+-- the same value.
+abbrev pub after_fork :
+    GCounter → ℕ → (ℕ × List (ℕ × ℕ))
+
+after_fork counter new_replica =
+    ( new_replica
+    , insert_zero (counts counter) new_replica )
+
+-- Strictly increasing replicas: one entry per replica,
+-- in order, so lookup, snapshot, and the merge walk all
+-- mean the same thing.
+abbrev pub sorted : List (ℕ × ℕ) → Prop
+
+sorted [] = True
+
+sorted [ entry ] = True
+
+sorted ((first_replica, first_count)
+        :: (second_replica, second_count) :: rest) =
+    first_replica < second_replica
+    × sorted ((second_replica, second_count) :: rest)
+
+-- The ghost invariant every GCounter carries: entries
+-- sorted by strictly increasing replica, and the own
+-- replica among them. Reviewing this definition is part
+-- of reviewing the contract: without the own-slot arm,
+-- increment could raise nothing and still satisfy its
+-- model equation on a counter that never had a slot.
+abbrev pub well_formed : GCounter → Prop
+
+well_formed counter =
+    sorted (counts counter)
+    × known counter (replica counter) ≡ true
